@@ -20,8 +20,10 @@ public interface IYtDlpProviderNode : INode
 	Task<string> DownloadFromUrl(string url, string outputPath);
 	string GetYtDlpExecutablePath();
 	string GetDenoExecutablePath();
+	string GetFfmpegExecutablePath();
 	Task<string> GetYtDlpVersion();
 	Task<string> GetDenoVersion();
+	Task<string> GetFfmpegVersion();
 	Task<string> GetLatestYtDlpVersionFromGitHub();
 	Task<string> GetLatestDenoVersionFromGitHub();
 	Task ForceUpdateYtDlp();
@@ -68,7 +70,7 @@ public partial class YtDlpProviderNode : Node, IYtDlpProviderNode
 	{
 		try
 		{
-			GD.Print("Checking yt-dlp and deno status...");
+			GD.Print("Checking yt-dlp, deno and ffmpeg status...");
 			YtDlpStatusChecked?.Invoke(
 				new StatusCheckResult<YtDlpStatus>(
 					YtDlpStatus.Checking,
@@ -77,25 +79,28 @@ public partial class YtDlpProviderNode : Node, IYtDlpProviderNode
 
 			var ytDlpPath = await EnsureYtDlp();
 			var denoPath = await EnsureDeno();
+			var ffmpegPath = await EnsureFfmpeg();
 
 			// Get version numbers
 			var ytDlpVersion = await GetYtDlpVersion();
 			var denoVersion = await GetDenoVersion();
+			var ffmpegVersion = await GetFfmpegVersion();
 
 			// Normalize paths (convert backslashes to forward slashes)
 			var normalizedYtDlpPath = ytDlpPath.Replace("\\", "/");
 			var normalizedDenoPath = denoPath.Replace("\\", "/");
+			var normalizedFfmpegPath = ffmpegPath.Replace("\\", "/");
 
-			GD.Print($"yt-dlp ready at {ytDlpPath}, deno ready at {denoPath}");
+			GD.Print($"yt-dlp ready at {ytDlpPath}, deno ready at {denoPath}, ffmpeg ready at {ffmpegPath}");
 			YtDlpStatusChecked?.Invoke(
 				new StatusCheckResult<YtDlpStatus>(
 					YtDlpStatus.Ready,
-					$"yt-dlp and deno ready",
-					$"yt-dlp: {normalizedYtDlpPath} (v{ytDlpVersion})\ndeno: {normalizedDenoPath} (v{denoVersion})"));
+					$"yt-dlp, deno and ffmpeg ready",
+					$"yt-dlp: {normalizedYtDlpPath} (v{ytDlpVersion})\ndeno: {normalizedDenoPath} (v{denoVersion})\nffmpeg: {normalizedFfmpegPath} (v{ffmpegVersion})"));
 		}
 		catch (Exception ex)
 		{
-			GD.PrintErr($"yt-dlp/deno status check failed: {ex.Message}");
+			GD.PrintErr($"yt-dlp/deno/ffmpeg status check failed: {ex.Message}");
 			YtDlpStatusChecked?.Invoke(
 				new StatusCheckResult<YtDlpStatus>(YtDlpStatus.FatalError, null, ex.Message));
 		}
@@ -155,6 +160,34 @@ public partial class YtDlpProviderNode : Node, IYtDlpProviderNode
 		}
 
 		return denoExecutablePath;
+	}
+
+	private async Task<string> EnsureFfmpeg()
+	{
+		var ffmpegDir = GetYtDlpDirectory(); // Use same directory as yt-dlp
+		Directory.CreateDirectory(ffmpegDir);
+
+		var ffmpegExecutablePath = GetFfmpegExecutablePath();
+
+		if (!FileWrapper.Exists(ffmpegExecutablePath))
+		{
+			GD.Print("Downloading ffmpeg...");
+			YtDlpStatusChecked?.Invoke(
+				new StatusCheckResult<YtDlpStatus>(
+					YtDlpStatus.Downloading,
+					null,
+					"Downloading ffmpeg..."));
+
+			await DownloadFfmpeg(ffmpegExecutablePath);
+
+			// Make executable on Unix systems
+			if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+			{
+				MakeFileExecutable(ffmpegExecutablePath);
+			}
+		}
+
+		return ffmpegExecutablePath;
 	}
 
 	private async Task DownloadYtDlp(string destinationPath)
@@ -217,6 +250,36 @@ public partial class YtDlpProviderNode : Node, IYtDlpProviderNode
 		{
 			throw new PlatformNotSupportedException("Unsupported operating system for deno download");
 		}
+	}
+
+	private async Task DownloadFfmpeg(string destinationPath)
+	{
+		// yt-dlp needs ffmpeg to merge separate video+audio formats (e.g. the
+		// AV1+opus selection YouTube serves). ffmpeg-static publishes standalone
+		// per-platform binaries — no archive to extract — and covers Windows,
+		// Linux x64/arm64 and macOS Intel/Apple Silicon. (evermeet.cx, the usual
+		// macOS source, ships Intel-only.)
+		string platformArch;
+
+		if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+		{
+			platformArch = "win32-x64";
+		}
+		else if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+		{
+			platformArch = RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? "linux-arm64" : "linux-x64";
+		}
+		else if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
+		{
+			platformArch = RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? "darwin-arm64" : "darwin-x64";
+		}
+		else
+		{
+			throw new PlatformNotSupportedException("Unsupported operating system for ffmpeg download");
+		}
+
+		var downloadUrl = $"https://github.com/eugeneware/ffmpeg-static/releases/latest/download/ffmpeg-{platformArch}";
+		await DownloadFile(downloadUrl, destinationPath);
 	}
 
 	private async Task DownloadFile(string url, string destinationPath)
@@ -297,6 +360,13 @@ public partial class YtDlpProviderNode : Node, IYtDlpProviderNode
 		return Path.Combine(ytDlpDir, executableName);
 	}
 
+	public string GetFfmpegExecutablePath()
+	{
+		var ytDlpDir = GetYtDlpDirectory(); // Use same directory as yt-dlp
+		var executableName = RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? "ffmpeg.exe" : "ffmpeg";
+		return Path.Combine(ytDlpDir, executableName);
+	}
+
 	private string GetYtDlpDirectory()
 	{
 		return ProjectSettings.GlobalizePath("user://yt-dlp");
@@ -306,12 +376,24 @@ public partial class YtDlpProviderNode : Node, IYtDlpProviderNode
 	{
 		var ytDlpPath = GetYtDlpExecutablePath();
 
+		// Point yt-dlp at the ffmpeg we install ourselves so it can merge
+		// separate video+audio formats without a system-wide ffmpeg install.
+		var ffmpegLocation = GetYtDlpDirectory();
+
+		// yt-dlp needs a JavaScript runtime (deno) to solve YouTube's player
+		// challenges; it only searches PATH by default, so hand it the deno we
+		// install next to yt-dlp.
+		var denoPath = GetDenoExecutablePath();
+		var jsRuntimesArgument = FileWrapper.Exists(denoPath)
+			? $" --js-runtimes \"deno:{denoPath}\""
+			: string.Empty;
+
 		var process = new Process
 		{
 			StartInfo = new ProcessStartInfo
 			{
 				FileName = ytDlpPath,
-				Arguments = $"\"{url}\" -o \"{outputPath}\" --force-overwrites --no-progress",
+				Arguments = $"\"{url}\" -o \"{outputPath}\" --force-overwrites --no-progress --ffmpeg-location \"{ffmpegLocation}\"{jsRuntimesArgument}",
 				UseShellExecute = false,
 				RedirectStandardOutput = true,
 				RedirectStandardError = true,
@@ -432,6 +514,57 @@ public partial class YtDlpProviderNode : Node, IYtDlpProviderNode
 		catch (Exception ex)
 		{
 			GD.PrintErr($"Failed to get deno version: {ex.Message}");
+			return "Unknown";
+		}
+	}
+
+	public async Task<string> GetFfmpegVersion()
+	{
+		try
+		{
+			var ffmpegPath = GetFfmpegExecutablePath();
+			if (!FileWrapper.Exists(ffmpegPath))
+			{
+				return "Not installed";
+			}
+
+			var process = new Process
+			{
+				StartInfo = new ProcessStartInfo
+				{
+					FileName = ffmpegPath,
+					Arguments = "-version",
+					UseShellExecute = false,
+					RedirectStandardOutput = true,
+					RedirectStandardError = true,
+					CreateNoWindow = true
+				}
+			};
+
+			process.Start();
+			var output = await process.StandardOutput.ReadToEndAsync();
+			await process.WaitForExitAsync();
+
+			// First line looks like:
+			// "ffmpeg version 6.1.1 Copyright (c) 2000-2023 the FFmpeg developers"
+			var firstLine = output.Split('\n')[0].Trim();
+			const string versionPrefix = "ffmpeg version ";
+			if (firstLine.StartsWith(versionPrefix))
+			{
+				var versionPart = firstLine.Substring(versionPrefix.Length).Trim();
+				// Remove everything after the first space
+				var spaceIndex = versionPart.IndexOf(' ');
+				if (spaceIndex > 0)
+				{
+					versionPart = versionPart.Substring(0, spaceIndex);
+				}
+				return versionPart;
+			}
+			return firstLine;
+		}
+		catch (Exception ex)
+		{
+			GD.PrintErr($"Failed to get ffmpeg version: {ex.Message}");
 			return "Unknown";
 		}
 	}

@@ -7,7 +7,8 @@ changed, and how to run it.
 
 ## TL;DR
 
-The project could not run on macOS for three independent reasons:
+The project could not run on macOS for three independent reasons — plus a
+fourth, platform-independent bug that silently broke all local playback:
 
 1. **Video embedding was Windows-only** — the player set `MediaPlayer.Hwnd`
    (a Windows concept) and guessed the target window from
@@ -18,8 +19,13 @@ The project could not run on macOS for three independent reasons:
    3.10.x's search paths.
 3. **The `deno` download URL was hardcoded to `x86_64`** for macOS — wrong on
    Apple Silicon.
+4. **A scene/C# node name mismatch broke AutoInject binding** (all platforms) —
+   the display-screen scene named its shader node `"Pulsing background"` while
+   the C# property is `PulsingBackground`; Chickensoft AutoInject looks up
+   `%PulsingBackground`, fails, and leaves the property null, so every playback
+   path died on a null reference before starting VLC.
 
-All three are fixed. The project builds cleanly (`dotnet build` → 0 errors) and
+All four are fixed. The project builds cleanly (`dotnet build` → 0 errors) and
 a standalone smoke test confirmed the libvlc loading path works end-to-end on
 macOS. See [How to run](#how-to-run-on-macos).
 
@@ -83,6 +89,35 @@ The macOS branch hardcoded
 That works on Intel macOS but is wrong on Apple Silicon, which needs
 `deno-aarch64-apple-darwin.zip`. (`yt-dlp` was already fine — it ships a
 universal binary and the `chmod +x` handling is correct.)
+
+### D. Scene/C# node name mismatch broke AutoInject binding (all platforms)
+
+`DisplayScreen.tscn` named the pulsing-shader node `"Pulsing background"`
+(with a space), while the C# property is `PulsingBackground`. Chickensoft
+AutoInject binds owner-unique nodes by Pascal-casing the property name and
+prefixing `%` (`AutoConnector.ConnectNodes` looks up `%PulsingBackground`).
+The node has `unique_name_in_owner = true`, but the space in the name meant
+the lookup failed. The failure chain:
+
+- `AutoConnector.ConnectNodes` calls `GD.PushError` ("AutoConnect: Node at
+  '%PulsingBackground' does not exist…") and throws
+  `InvalidOperationException` — the only ERROR in the run log.
+- The throw escapes the `NotificationEnterTree` dispatch, but Godot dispatches
+  `NotificationReady` separately, so `OnReady()` still runs and VLC is
+  created — only `PulsingBackground` stays null (it is the last of the eight
+  `[Node]` properties).
+- `PlayLocal` then dies on `PulsingBackground.Visible = false` **before**
+  `VlcMp4Player.Start(...)` — no video and no "Embedding video into window"
+  output.
+- `ShowEmptyQueueScreen` dies on `PulsingBackground.Visible = true` **before**
+  `ShowDisplayScreen()` — the display window never becomes visible, so
+  `RootController.OnProcess`'s `!DisplayScreen.Visible` guard stays true and
+  re-triggers `ShowEmptyQueueScreenAndBgMusic()` every frame (1000+ "Queue is
+  empty" prints in one run).
+- `OnProcess` is `async void`, so the null-reference exceptions are swallowed
+  by the async state machine, and Godot does not log exceptions escaping
+  engine callbacks in this setup either — which is why the log shows exactly
+  one error and nothing else, despite two crash sites firing every frame.
 
 ---
 
@@ -148,6 +183,57 @@ var appleDarwinArch = RuntimeInformation.ProcessArchitecture == Architecture.Arm
 downloadUrl = $"https://github.com/denoland/deno/releases/latest/download/deno-{appleDarwinArch}-apple-darwin.zip";
 ```
 
+### 5. `KOKTKaraokeParty/Web/YtDlpProviderNode.cs` — ffmpeg auto-install
+
+yt-dlp needs `ffmpeg` to merge separate video+audio formats (e.g. the AV1+opus
+`313+251` selection YouTube serves). Without it the download "completes" with
+no usable file and playback shows nothing. The provider now installs ffmpeg
+into the same `user://yt-dlp` directory as yt-dlp/deno during `CheckStatus`,
+on **every** platform:
+
+- Source: [eugeneware/ffmpeg-static](https://github.com/eugeneware/ffmpeg-static)
+  latest-release standalone binaries (`ffmpeg-win32-x64`, `ffmpeg-linux-x64`,
+  `ffmpeg-linux-arm64`, `ffmpeg-darwin-x64`, `ffmpeg-darwin-arm64`) — no
+  archive extraction needed, and Apple Silicon is covered (evermeet.cx, the
+  usual macOS source, ships Intel-only and is not being extended to ARM).
+- `DownloadFromUrl` passes `--ffmpeg-location <yt-dlp dir>` to yt-dlp, so the
+  bundled binary is found without a system-wide install or `PATH` changes.
+
+### 6. `Controls/DisplayScreen/` — pulsing background disabled during playback
+
+The display screen's pulsing-background `ColorRect` runs a voronoi shader
+that re-renders every frame. While a video/CDG is playing this competes with
+playback for GPU time and is very expensive on macOS. `PlayLocal` now hides the
+node for the duration of playback; `ShowNextUp` / `ShowEmptyQueueScreen` bring
+it back. (A settings toggle is left as a TODO in `DisplayScreen.cs`.) The scene
+node was named `"Pulsing background"`; it is renamed in section 7 to fix the
+AutoInject binding from [D](#d-scenec-node-name-mismatch-broke-autoinject-binding-all-platforms).
+
+### 7. `Controls/DisplayScreen/DisplayScreen.tscn` — node renamed (binding fix)
+
+`"Pulsing background"` → `"PulsingBackground"`, matching the C# property name
+so AutoInject's `%PulsingBackground` lookup succeeds. `unique_name_in_owner`
+stays `true`; nothing else referenced the old name (verified by grep). This is
+the fix for [D](#d-scenec-node-name-mismatch-broke-autoinject-binding-all-platforms)
+and also stops the per-frame "Queue is empty" spam — once the empty-queue
+screen can actually become visible, `OnProcess`'s guard stops re-triggering.
+
+### 8. `Controls/DisplayScreen/DisplayScreen.cs` — display screen shown for VLC playback
+
+The `Youtube` and `LocalMp4` branches of `PlayLocal` now call
+`ShowDisplayScreen()` before `VlcMp4Player.Start(...)`, matching the CDG
+branch. VLC embeds its video output into the display window, so when the window
+was hidden (e.g. dismissed during the next-up countdown) the song previously
+played as audio-only into an invisible window.
+
+### 9. `Web/YtDlpProviderNode.cs` — bundled deno passed to yt-dlp explicitly
+
+yt-dlp only searches `PATH` for JavaScript runtimes, so the deno it installs
+next to itself was invisible to it ("No supported JavaScript runtime could be
+found" warning in the download log). `DownloadFromUrl` now appends
+`--js-runtimes "deno:<path>"` when the bundled deno exists, so YouTube player
+challenges can be solved without a system-wide deno/node install.
+
 ### Not changed (verified OK for macOS)
 
 - `NAudio` usage is decode-only (no WASAPI/DirectSound dependencies).
@@ -198,6 +284,42 @@ Source-level checks that backed this up (LibVLCSharp 3.10.2 / Godot 4.4):
   `DisplayServer.WindowGetNativeHandle(long handleType, long windowId)` accepts
   it. `HandleType.WindowView` → `NSView*` on macOS.
 
+### ffmpeg & AV1 playback verification
+
+Verified on macOS (x86_64 and arm64 plugin sets are identical in this respect):
+
+1. The ffmpeg-static `releases/latest/download/ffmpeg-darwin-x64` URL downloads
+   cleanly (75 MB), runs after `chmod +x`, and reports `ffmpeg version 6.1.1` —
+   i.e. the app's auto-install path produces a working binary. ✔
+2. The bundled libvlc (3.0.24) loads its plugins by recursively scanning
+   `vlc/plugins` when `plugins.dat` is absent (the NuGet packages ship no
+   `plugins.dat` on any platform; 412 modules load via the scan). ✔
+3. An AV1+opus Matroska file (the `313+251` merge yt-dlp selects on YouTube)
+   plays end-to-end through `LibVLCSharp 3.10.2`: `mkv` demuxer, **`dav1d`
+   decodes the `av01` stream**, `opus` audio decodes, `EndReached` fires. So
+   once ffmpeg is present and yt-dlp merges the formats, the result is
+   playable — no H.264-only format pinning needed. ✔
+
+### In-app run notes (from the run logs)
+
+- The `Loading .../libvlc/osx-x64/lib/libvlc{,core}.dylib` lines are
+  **LibVLCSharp's own diagnostics** from `Core.Initialize()` (the 3.10.2
+  assembly contains exactly one `"Loading "` format string; the app code has
+  no such print). They appear while session preparation runs VLC init in
+  parallel with the yt-dlp/deno/ffmpeg check, and they prove the **default**
+  search path (`<basedir>/libvlc/osx-<arch>/lib`) resolves on macOS — the
+  explicit-path fallback in `EnsureLibVlcInitialized()` was not needed here
+  (neither "Core.Initialize() failed" nor "Retrying" appears in the log).
+- The "audio but no video" runs predate the shader-hide change (no AutoConnect
+  error in those logs): embedding worked, but without ffmpeg yt-dlp had
+  downloaded the raw `f251` Opus stream — audio-only — instead of merging
+  video+audio. With ffmpeg in place, yt-dlp merges `137+251` into an MKV and
+  playback has video (see the AV1 verification above).
+- The first run *with* the shader-hide change showed the full failure chain
+  from [D](#d-scenec-node-name-mismatch-broke-autoinject-binding-all-platforms):
+  one AutoConnect error, then "Queue is empty" every frame and no playback.
+  The scene rename (section 7) is the fix.
+
 ---
 
 ## How to run on macOS
@@ -213,7 +335,8 @@ Source-level checks that backed this up (LibVLCSharp 3.10.2 / Godot 4.4):
 
 What to expect: session preparation initializes VLC (this is where the old code
 threw); playing a local MP4 now embeds the video into the Display Screen window;
-the deno/yt-dlp tools download during session prep.
+the deno/yt-dlp/ffmpeg tools download during session prep (ffmpeg is needed by
+yt-dlp to merge separate video+audio formats).
 
 ---
 
@@ -229,6 +352,11 @@ the deno/yt-dlp tools download during session prep.
   aligning before running the test project.
 - **Linux X11 branch:** the `XWindow` embedding path was kept conservative;
   Godot 4.4's X11 backend native-handle semantics were not verified here.
+- **Empty-queue spam guard (optional polish):** with the binding fixed the
+  spam resolves itself, but `RootController.OnProcess` still re-invokes
+  `ShowEmptyQueueScreenAndBgMusic()` every frame until the window becomes
+  visible; a one-shot debounce guard would make that robust against any future
+  exception in that path.
 - **`IVlcMp4Player` indirection:** the `// TODO: this properly` comment on
   `DisplayScreen`'s field remains — the interface could be dropped once the
   player is only ever used concretely.

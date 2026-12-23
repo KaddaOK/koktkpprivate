@@ -57,6 +57,8 @@ public partial class DisplayScreen : Window, IDisplayScreen
 
     [Node] public ICdgRendererNode CdgRendererNode { get; private set; } = default!;
 
+    [Node] public IColorRect PulsingBackground { get; private set; } = default!;
+
     #endregion
 
     #region Signals
@@ -110,6 +112,12 @@ public partial class DisplayScreen : Window, IDisplayScreen
         BgMusicPlayingListing.Visible = false;
         TemporarilyDismissLabel.Visible = false;
 
+        // The pulsing background shader re-renders every frame and competes with
+        // playback for GPU time (very expensive on macOS), so hide it while
+        // anything is playing. ShowNextUp / ShowEmptyQueueScreen bring it back.
+        // TODO: make this a settings toggle instead of always-on during playback.
+        PulsingBackground.Visible = false;
+
         if (item.ItemType == ItemType.LocalMp3G || item.ItemType == ItemType.LocalMp3GZip)
         {
             CdgRendererNode.Visible = true;
@@ -118,10 +126,15 @@ public partial class DisplayScreen : Window, IDisplayScreen
         }
         else if (item.ItemType == ItemType.Youtube)
         {
+            // VLC embeds its video output into this window, so it has to be
+            // visible or the song plays as audio-only (e.g. after the user
+            // dismissed the screen during the next-up countdown).
+            ShowDisplayScreen();
             VlcMp4Player.Start(item.TemporaryDownloadPath, CancellationToken.None);
         }
         else if (item.ItemType == ItemType.LocalMp4)
         {
+            ShowDisplayScreen();
             VlcMp4Player.Start(item.PerformanceLink, CancellationToken.None);
         }
         else
@@ -200,6 +213,7 @@ public partial class DisplayScreen : Window, IDisplayScreen
         BgMusicPlayingListing.Visible = true;
         TemporarilyDismissLabel.Visible = true;
         CdgRendererNode.Visible = false;
+        PulsingBackground.Visible = true;
         ShowDisplayScreen();
     }
 
@@ -243,6 +257,7 @@ public partial class DisplayScreen : Window, IDisplayScreen
         BgMusicPlayingListing.Visible = true;
         TemporarilyDismissLabel.Visible = true;
         CdgRendererNode.Visible = false;
+        PulsingBackground.Visible = true;
         ShowDisplayScreen();
     }
 
