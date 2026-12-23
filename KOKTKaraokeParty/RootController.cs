@@ -127,6 +127,10 @@ IProvide<IDisplayScreen>
 	private double _indeterminateKarafunProgressValue;
 	private int _indeterminateKarafunProgressDirection = 1;
 	private bool _hasWizardCompleted;
+	// Set when a playback attempt failed to start (see PlaybackCoordinationService.PlaybackFailed).
+	// While this matches NowPlaying and the queue is paused, pressing resume retries the item
+	// instead of resuming playback that never started.
+	private QueueItem _playbackRetryItem;
 
 	#endregion
 
@@ -291,6 +295,7 @@ IProvide<IDisplayScreen>
 		_playbackCoordination.PlaybackDurationChanged += UpdatePlaybackDuration;
 		_playbackCoordination.PlaybackProgressChanged += (progressMs) => CallDeferred(nameof(UpdatePlaybackProgress), progressMs);
 		_playbackCoordination.PlaybackFinished += OnPlaybackFinished;
+		_playbackCoordination.PlaybackFailed += OnPlaybackFailed;
 		_playbackCoordination.ProgressSliderUpdateRequested += (stateText, maxSeconds, valueSeconds, enableEditing) => 
 			Callable.From(() => SetProgressSlider(stateText, maxSeconds, valueSeconds, enableEditing)).CallDeferred();
 		
@@ -521,10 +526,28 @@ IProvide<IDisplayScreen>
 	{
 		Callable.From(() => 
 		{
+			if (_playbackRetryItem == item)
+			{
+				_playbackRetryItem = null;
+			}
 			_queueManagement.FinishedPlaying(item);
 			RemoveQueueTreeRow(item);
 			DisplayScreen.ClearDismissed();
 			DisplayScreen.HideDisplayScreen();
+		}).CallDeferred();
+	}
+
+	private void OnPlaybackFailed(QueueItem item, string message)
+	{
+		// A playback attempt could not start (e.g. the Karafun remote is not
+		// connected). Keep the item as NowPlaying, tell the user, and pause the
+		// queue; pressing resume will retry this item (see the play/pause button
+		// handler), and skip abandons the retry.
+		_playbackRetryItem = item;
+		Callable.From(() => 
+		{
+			ShowMessageDialog("Playback problem", message);
+			_queueManagement.Pause();
 		}).CallDeferred();
 	}
 
@@ -682,11 +705,28 @@ IProvide<IDisplayScreen>
 		{
 			if (_queueManagement.IsPaused)
 			{
+				var retryItem = _playbackRetryItem;
+				_playbackRetryItem = null;
 				_queueManagement.Resume();
-				_ = _playbackCoordination.ResumeCurrentPlaybackAsync(_queueManagement.NowPlaying);
+				if (retryItem != null && retryItem == _queueManagement.NowPlaying)
+				{
+					// The current item previously failed to start (e.g. the Karafun
+					// remote was not connected); resuming means "try it again".
+					GD.Print($"Resume pressed with a failed item ({retryItem.SongName}) — retrying playback.");
+					_ = Task.Run(async () => 
+					{
+						var cancellationToken = _queueManagement.GetPlaybackCancellationToken();
+						await _playbackCoordination.RetryPlaybackAsync(retryItem, cancellationToken);
+					});
+				}
+				else
+				{
+					_ = _playbackCoordination.ResumeCurrentPlaybackAsync(_queueManagement.NowPlaying);
+				}
 			}
 			else
 			{
+				_playbackRetryItem = null;
 				_queueManagement.Pause();
 				_ = _playbackCoordination.PauseCurrentPlaybackAsync(_queueManagement.NowPlaying);
 			}
@@ -695,10 +735,32 @@ IProvide<IDisplayScreen>
 		MainQueueSkipButton = GetNode<Button>($"%{nameof(MainQueueSkipButton)}");
 		MainQueueSkipButton.Pressed += async () =>
 		{
+			var nowPlaying = _queueManagement.NowPlaying;
+
+			// If the current item failed to start and resume would retry it,
+			// skipping abandons it instead: drop the retry and advance the queue.
+			// No Karafun NextRequest here — the song was never queued in the room.
+			if (_playbackRetryItem != null && nowPlaying == _playbackRetryItem)
+			{
+				_playbackRetryItem = null;
+				// Cancel any retry attempt still in flight, and un-pause: the
+				// queue was paused because of this failure, so leaving it
+				// paused here would stall the queue on the next item.
+				_queueManagement.Skip();
+				_queueManagement.Resume();
+				GD.Print($"Skipping failed item ({nowPlaying.SongName}) — abandoning retry.");
+				Callable.From(() => 
+				{
+					_queueManagement.FinishedPlaying(nowPlaying);
+					RemoveQueueTreeRow(nowPlaying);
+					DisplayScreen.ClearDismissed();
+					DisplayScreen.HideDisplayScreen();
+				}).CallDeferred();
+				return;
+			}
+
 			if (!_queueManagement.IsPaused)
 			{
-				var nowPlaying = _queueManagement.NowPlaying;
-				
 				// If Karafun is playing via remote control, send NextRequest.
 				// Queue items added from search results are ItemType.KarafunRemote
 				// (the song ID lives in Identifier).

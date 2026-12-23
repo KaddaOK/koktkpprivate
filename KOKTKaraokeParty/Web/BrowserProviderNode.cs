@@ -550,7 +550,7 @@ public partial class BrowserProviderNode : Node, IBrowserProviderNode
 
     public async Task ToggleYoutubePlayback() => await _youtubeAutomator.ToggleYoutubePlayback(_page);
 
-    public async Task SeekKarafun(long positionMs) => await _karafunAutomator.Seek(_page, positionMs);
+    public async Task SeekKarafun(long positionMs) => await _karafunAutomator.Seek(_karafunWebPlayerPage, positionMs);
     
     /// <summary>
     /// Launch the Karafun web player in a controlled browser and start monitoring for progress updates.

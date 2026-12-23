@@ -32,7 +32,10 @@ macOS. See [How to run](#how-to-run-on-macos).
 The Karafun remote-control integration was debugged in a second phase after
 playback was working (settings fetch blocked by an F5 JS challenge, resume
 using a non-existent protocol message, skip not propagating for remote queue
-items). See [Karafun remote control (phase 2)](#karafun-remote-control-phase-2).
+items). That phase also removed the deprecated `ItemType.KarafunWeb`, made
+failed Karafun playback pause-and-ask instead of skipping silently, and
+updated Karafun seeking for the player's new `<input type="range">` scrubber.
+See [Karafun remote control (phase 2)](#karafun-remote-control-phase-2).
 
 ---
 
@@ -294,8 +297,8 @@ consequences:
 - **There is no seek/position message either** — the registry has Pitch /
   Tempo / TrackVolume / SongMod but nothing that moves the playhead. Dragging
   the progress bar therefore cannot seek a remote Karafun song at the protocol
-  level; only the browser-automation mode (`KarafunAutomator.Seek`, which
-  drives the player UI in a real browser) can seek.
+  level; only `KarafunAutomator.Seek`, which drives the player UI in the
+  launched Karafun web player page, can seek (section 17).
 
 ### 10. `Web/BrowserProviderNode.cs` + `Web/KarafunRemoteClient.cs` — settings fetch through a real browser
 
@@ -388,34 +391,112 @@ Removed:
   `PauseKarafun` / `ResumeKarafun`.
 
 Behavior change: when a `KarafunRemote` item can't play (remote not connected,
-invalid song ID, or the queue command fails), the item is now **skipped with a
-`GD.PrintErr` log and the queue advances** (`PlaybackFinished` fires). It is
-no longer "rescued" by the browser fallback. The unknown-type default branch
-in `PlayBasedOnTypeAsync` also fires `PlaybackFinished` so a stale/corrupt
-entry can never stall the queue (previously it logged and left `NowPlaying`
-set forever).
+invalid song ID, or the queue command fails), the item is no longer "rescued"
+by the browser fallback — and (superseding the interim skip-on-failure
+behavior) it is no longer silently skipped either: the app now **pauses the
+queue, tells the user, and retries the item when they press resume** (section
+16). The unknown-type default branch in `PlayBasedOnTypeAsync` still fires
+`PlaybackFinished` so a stale/corrupt entry can never stall the queue
+(previously it logged and left `NowPlaying` set forever) — a permanently
+unknown type deliberately does **not** get the pause-and-retry treatment.
 
 Kept on purpose: the **Launch Karafun Web Player** button (wizard Step 5 +
 setup tab) and `BrowserProviderNode.LaunchKarafunWebPlayer` /
 `KarafunAutomator.MonitorKarafunWebPlayer` — launching the player page is part
 of the remote-mode setup flow and is unrelated to the removed item type, as is
-the `KarafunWebPlayerLaunched` wizard flag. `KarafunAutomator.Seek` (the
-`.player__audio__bar` DOM write) also stays; it is the only Karafun position
-write and is only reachable when the controlled browser owns a Karafun page.
+the `KarafunWebPlayerLaunched` wizard flag. `KarafunAutomator.Seek` also stays;
+it was rewritten for the new player markup (section 17).
+
+### 16. Karafun play failures pause and ask instead of skipping silently
+
+Previously a failed Karafun playback attempt was logged and the item dropped
+from the queue without the user ever being told. Now the failure is surfaced
+and recoverable:
+
+- **New event:** `PlaybackCoordinationService.PlaybackFailed(QueueItem, string
+  message)`. All three failure paths in `PlayKarafunRemoteAsync` fire it —
+  invalid song ID, remote not connected, and a queue-command failure — and
+  **return without firing `PlaybackFinished`**. That is deliberate: the item
+  stays `NowPlaying`, and the play loop in `RootController.OnProcess` is
+  guarded by `!IsPaused && NowPlaying == null`, so nothing else can start
+  while the failure is unresolved.
+- **`QueueSongAsync` is now wrapped in try/catch** — `SendMessageAsync` can
+  throw if the socket drops between the connection-state check and the send;
+  that counts as a failed attempt, not a crash.
+- **`RootController.OnPlaybackFailed`** records the item in
+  `_playbackRetryItem`, shows a "Playback problem" dialog with the message,
+  and calls `_queueManagement.Pause()`.
+- **Resume retries:** the play/pause button handler checks
+  `_playbackRetryItem == NowPlaying` when resuming. If so it calls the new
+  `PlaybackCoordinationService.RetryPlaybackAsync`, which re-runs only
+  `PlayBasedOnTypeAsync` — no countdown or background-music step, since the
+  item was already announced when it first tried to play. Otherwise resume
+  behaves as before (`ResumeCurrentPlaybackAsync`).
+- **Skip abandons:** pressing skip on a failed item clears `_playbackRetryItem`,
+  calls `Skip()` (cancels any retry still in flight) **and** `Resume()` (the
+  pause was caused by this failure; staying paused would stall the next item),
+  then defers `FinishedPlaying` + row removal. No Karafun `NextRequest` is
+  sent — the song never made it into the room's queue.
+- `_playbackRetryItem` is cleared on finish, pause, skip, and retry, so a
+  non-null value always means "the queue is paused because this item failed
+  to start" — which is what makes the resume-retry and skip-abandon checks
+  safe.
+
+### 17. Karafun seek updated for the new web player markup
+
+Karafun's player page (`karafun.com/web/discover/`, opened by **Launch Karafun
+Web Player**) now exposes its scrubber as an `<input type="range">`; the old
+`.player__audio__bar` element is gone, so the previous DOM write could no
+longer seek.
+
+The page has **two** `<input type="range">` controls — the seek scrubber and
+the volume control — and neither has a semantic class or id. Picking the wrong
+one would drag the volume instead of the song position, so `Seek` identifies
+the scrubber structurally:
+
+- The transport strip is the element whose ancestor chain contains **both**
+  `tabular-nums` time labels (elapsed + remaining); the seek bar is the range
+  input inside it, while the volume control sits in the top bar, nowhere near
+  those labels. `SeekScrubberScript` walks up each range input's ancestors and
+  picks the input whose first "≥2 time labels" ancestor is **closest** (fewest
+  hops). Stray `tabular-nums` elsewhere on the page are ignored and the volume
+  control can never be selected. The seek input only exists while a song is
+  playing, so a missing scrubber is reported, not guessed at.
+- The lookup **and** the seek happen in one page evaluation
+  (`SeekScrubberScript`), removing the re-query race between finding the input
+  and acting on it.
+- It prefers a **trusted click** at the proportional position on the scrubber's
+  box (`Mouse.ClickAsync` — the browser moves the thumb natively and fires the
+  right events). If the scrubber has no clickable box, the same script falls
+  back to setting the value via the native setter and firing `input`/`change`
+  events so framework-controlled sliders pick it up. The whole path is in
+  try/catch with `GD.PrintErr` logging.
+- `BrowserProviderNode.SeekKarafun` now targets `_karafunWebPlayerPage` (the
+  headed-browser page where the player lives) instead of `_page`. `Seek`
+  null-checks its page argument, so a non-launched player is a no-op.
+- The Karafun remote protocol has **no seek or position message**, so this DOM
+  manipulation is the only way to seek Karafun playback, and it requires the
+  player page to be open alongside the remote connection.
+- `MonitorKarafunWebPlayer`'s `.select-none.tabular-nums` time selector was
+  left as-is — there was no evidence it changed and progress reporting was
+  not reported broken.
 
 ---
 
 ## Verification
 
-### Build
+### Build & tests
 
 ```
 dotnet build KOKTKaraokeParty/KOKTKaraokeParty.csproj
-→ Build succeeded. 0 Error(s), 3 Warning(s)
+→ Build succeeded. 0 Error(s), 2 Warning(s)
+
+dotnet test KOKTKaraokeParty.Tests/KOKTKaraokeParty.Tests.csproj
+→ Passed! Failed: 0, Passed: 78, Skipped: 0, Total: 78
 ```
 
-The 3 warnings are pre-existing and unrelated (`CS0693` ×2 in
-`Web/WebAutomatorBase.cs`, `CS0219` in `Web/KarafunAutomator.cs`).
+The 2 warnings are pre-existing and unrelated (`CS0693` ×2 in
+`Web/WebAutomatorBase.cs`).
 
 The native libraries are copied into the build output as expected:
 `.godot/mono/temp/bin/Debug/libvlc/` contains `osx-x64`, `osx-arm64`, `win-x64`,

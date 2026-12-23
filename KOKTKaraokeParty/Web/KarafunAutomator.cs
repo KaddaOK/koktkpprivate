@@ -30,37 +30,117 @@ public class KarafunAutomator : WebAutomatorBase<KarafunStatus>, IKarafunAutomat
     public long? CurrentPositionMs { get; private set; }
     public long? ItemDurationMs { get; private set; }
 
-public async Task Seek(IPage page, long positionMs)
+    public async Task Seek(IPage page, long positionMs)
     {
-        if (CurrentPositionMs != null && ItemDurationMs != null)
+        if (page == null || ItemDurationMs == null || ItemDurationMs <= 0)
         {
-            if (positionMs < 0)
+            return;
+        }
+
+        if (positionMs < 0)
+        {
+            positionMs = 0;
+        }
+        else if (positionMs > ItemDurationMs)
+        {
+            return;
+        }
+
+        var fraction = (double)positionMs / ItemDurationMs.Value;
+
+        // The player page has TWO <input type="range"> controls — the seek
+        // scrubber and the volume control — and neither has a semantic class or
+        // id. SeekScrubberScript tells them apart structurally (see its doc
+        // comment), locates the seek bar, and either returns its box for a
+        // trusted click at the proportional position or sets its value directly
+        // when it has no clickable box. Doing the lookup AND the seek in ONE
+        // evaluation removes the re-query race and makes it impossible to land
+        // on the volume control.
+        try
+        {
+            var result = await page.EvaluateFunctionAsync<double[]>(SeekScrubberScript, fraction);
+            if (result == null || result.Length == 0)
             {
-                positionMs = 0;
-            }
-            else if (positionMs > ItemDurationMs)
-            {
+                GD.PrintErr("Karafun seek: seek scrubber not found — it only exists while a song is playing.");
                 return;
             }
 
-            if (page != null)
+            if (result[1] > 0) // clickable box available
             {
-                var seekBar = await page.QuerySelectorAsync(".player__audio__bar");
-                if (seekBar != null)
-                {
-                    var seekBarRect = await seekBar.BoundingBoxAsync();
-                    var seekBarWidth = seekBarRect.Width;
-                    var seekBarX = seekBarRect.X;
-                    var seekBarY = seekBarRect.Y;
-                    var seekBarCenterX = seekBarX + seekBarWidth / 2;
-                    var seekBarCenterY = seekBarY + seekBarRect.Height / 2;
-                    var seekBarClickX = seekBarX + (seekBarWidth * positionMs / ItemDurationMs.Value);
-                    var seekBarClickY = seekBarCenterY;
-                    await page.Mouse.ClickAsync(seekBarClickX, seekBarClickY);
-                }
+                var clickX = (decimal)(result[2] + result[4] * fraction);
+                var clickY = (decimal)(result[3] + result[5] / 2);
+                await page.Mouse.ClickAsync(clickX, clickY);
+            }
+            else
+            {
+                GD.Print("Karafun seek: scrubber had no clickable box; value set programmatically.");
             }
         }
+        catch (Exception ex)
+        {
+            GD.PrintErr($"Karafun seek failed: {ex.Message}");
+        }
     }
+
+    /// <summary>
+    /// Finds the seek scrubber and seeks it to <c>fraction</c> of its range,
+    /// all in ONE evaluation. Returns <c>null</c> when the scrubber is not on
+    /// the page (it only exists while a song is playing); otherwise returns
+    /// <c>[1, clickable, x, y, width, height]</c>. When <c>clickable</c> is 1
+    /// the caller performs a trusted click at the proportional position; when
+    /// it is 0 the script has already set the value itself.
+    ///
+    /// The player has TWO <c>input[type="range"]</c> controls — the seek bar
+    /// and the volume control — and neither has a semantic class or id. They
+    /// are told apart structurally: the seek bar sits in the transport strip,
+    /// whose ancestor chain contains BOTH <c>tabular-nums</c> time labels
+    /// (elapsed + remaining); the volume control lives in the top bar, nowhere
+    /// near those labels. For every range input we walk up its ancestors and
+    /// record the first one holding at least two time labels; the input whose
+    /// such ancestor is CLOSEST (fewest hops) is the seek bar. Stray
+    /// <c>tabular-nums</c> elsewhere on the page are ignored, and the volume
+    /// control can never be selected.
+    ///
+    /// Fallback (no clickable box): set the value via the native setter and
+    /// fire input/change events so framework-controlled sliders pick it up.
+    /// </summary>
+    private const string SeekScrubberScript = @"(fraction) => {
+        const times = Array.from(document.querySelectorAll('.tabular-nums'));
+        if (times.length < 2) return null;
+        let best = null;
+        let bestHops = Infinity;
+        const inputs = Array.from(document.querySelectorAll('input[type=""range""]'));
+        for (const input of inputs) {
+            let el = input;
+            let hops = 0;
+            while (el && el.parentElement) {
+                let count = 0;
+                for (const t of times) {
+                    if (el.contains(t)) count++;
+                }
+                if (count >= 2) {
+                    if (hops < bestHops) { best = input; bestHops = hops; }
+                    break;
+                }
+                el = el.parentElement;
+                hops++;
+            }
+        }
+        if (!best) return null;
+        const r = best.getBoundingClientRect();
+        if (r.width > 0) {
+            return [1, 1, r.x, r.y, r.width, r.height];
+        }
+        const min = parseFloat(best.min) || 0;
+        const max = parseFloat(best.max) || 100;
+        const value = min + (max - min) * fraction;
+        const nativeSetter = Object.getOwnPropertyDescriptor(
+            window.HTMLInputElement.prototype, 'value').set;
+        nativeSetter.call(best, value);
+        best.dispatchEvent(new Event('input', { bubbles: true }));
+        best.dispatchEvent(new Event('change', { bubbles: true }));
+        return [1, 0, 0, 0, 0, 0];
+    }";
 
     public event PlaybackProgressEventHandler PlaybackProgress;
     public event PlaybackDurationChangedEventHandler PlaybackDurationChanged;

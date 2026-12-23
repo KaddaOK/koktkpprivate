@@ -15,6 +15,12 @@ public partial class PlaybackCoordinationService : Node
     public event Action<long> PlaybackDurationChanged;
     public event Action<long> PlaybackProgressChanged;
     public event Action<QueueItem> PlaybackFinished;
+    /// <summary>
+    /// Raised when a playback attempt could not start (e.g. the Karafun remote
+    /// is not connected). The item remains NowPlaying and the queue is expected
+    /// to be paused by the subscriber; resuming should retry the item.
+    /// </summary>
+    public event Action<QueueItem, string> PlaybackFailed;
     public event Action<string, int, int, bool> ProgressSliderUpdateRequested;
 
     private Settings _settings;
@@ -118,31 +124,63 @@ public partial class PlaybackCoordinationService : Node
         // KarafunRemote items have the song ID in the Identifier field
         if (!int.TryParse(item.Identifier, out int songId))
         {
-            GD.PrintErr($"Invalid song ID in KarafunRemote item: {item.Identifier} — skipping item.");
-            PlaybackFinished?.Invoke(item);
+            GD.PrintErr($"Invalid song ID in KarafunRemote item: {item.Identifier}");
+            PlaybackFailed?.Invoke(item,
+                $"\"{item.SongName}\" has an invalid song ID ({item.Identifier}), so Karafun cannot play it. " +
+                "Press resume to try again, or skip the song.");
             return;
         }
 
         if (!_karafunRemoteProvider.IsConnected)
         {
-            GD.PrintErr("Karafun remote not connected — skipping Karafun song. Reconnect the remote and re-add the song.");
-            PlaybackFinished?.Invoke(item);
+            GD.PrintErr("Karafun remote not connected — cannot start Karafun song.");
+            PlaybackFailed?.Invoke(item,
+                $"The Karafun remote is not connected, so \"{item.SongName}\" could not be started. " +
+                "Reconnect the remote, then press resume to try again — or skip the song.");
             return;
         }
 
         GD.Print($"Using Karafun remote control to queue song ID {songId}");
-        var success = await _karafunRemoteProvider.QueueSongAsync(songId, item.SingerName, cancellationToken);
-
-        if (!success)
+        bool queued;
+        try
         {
-            GD.PrintErr("Failed to queue song via Karafun remote — skipping item.");
-            PlaybackFinished?.Invoke(item);
+            queued = await _karafunRemoteProvider.QueueSongAsync(songId, item.SingerName, cancellationToken);
+        }
+        catch (Exception ex)
+        {
+            // SendMessageAsync can throw if the socket drops between the state
+            // check and the send; treat that as a failed attempt, not a crash.
+            GD.PrintErr($"Error queueing song via Karafun remote: {ex.Message}");
+            PlaybackFailed?.Invoke(item,
+                $"Karafun could not be reached while requesting \"{item.SongName}\" ({ex.Message}). " +
+                "Press resume to try again, or skip the song.");
+            return;
+        }
+
+        if (!queued)
+        {
+            GD.PrintErr("Failed to queue song via Karafun remote.");
+            PlaybackFailed?.Invoke(item,
+                $"Karafun did not accept the request for \"{item.SongName}\". " +
+                "Press resume to try again, or skip the song.");
             return;
         }
 
         await WaitForKarafunRemotePlaybackToFinishAsync(cancellationToken);
         GD.Print("Karafun remote playback finished.");
         PlaybackFinished?.Invoke(item);
+    }
+
+    /// <summary>
+    /// Retries a playback attempt that previously failed (see
+    /// <see cref="PlaybackFailed"/>). The countdown and background-music steps
+    /// are skipped because the item was already announced when it first tried
+    /// to play.
+    /// </summary>
+    public async Task RetryPlaybackAsync(QueueItem item, CancellationToken cancellationToken)
+    {
+        GD.Print($"Retrying playback of {item.SongName} by {item.ArtistName}");
+        await PlayBasedOnTypeAsync(item, cancellationToken);
     }
 
     private async Task WaitForKarafunRemotePlaybackToFinishAsync(CancellationToken cancellationToken)
