@@ -29,6 +29,11 @@ All four are fixed. The project builds cleanly (`dotnet build` → 0 errors) and
 a standalone smoke test confirmed the libvlc loading path works end-to-end on
 macOS. See [How to run](#how-to-run-on-macos).
 
+The Karafun remote-control integration was debugged in a second phase after
+playback was working (settings fetch blocked by an F5 JS challenge, resume
+using a non-existent protocol message, skip not propagating for remote queue
+items). See [Karafun remote control (phase 2)](#karafun-remote-control-phase-2).
+
 ---
 
 ## Requirements
@@ -205,9 +210,10 @@ The display screen's pulsing-background `ColorRect` runs a voronoi shader
 that re-renders every frame. While a video/CDG is playing this competes with
 playback for GPU time and is very expensive on macOS. `PlayLocal` now hides the
 node for the duration of playback; `ShowNextUp` / `ShowEmptyQueueScreen` bring
-it back. (A settings toggle is left as a TODO in `DisplayScreen.cs`.) The scene
-node was named `"Pulsing background"`; it is renamed in section 7 to fix the
-AutoInject binding from [D](#d-scenec-node-name-mismatch-broke-autoinject-binding-all-platforms).
+it back. (A settings toggle for the shader on idle screens was added later —
+see section 14.) The scene node was named `"Pulsing background"`; it is
+renamed in section 7 to fix the AutoInject binding from
+[D](#d-scenec-node-name-mismatch-broke-autoinject-binding-all-platforms).
 
 ### 7. `Controls/DisplayScreen/DisplayScreen.tscn` — node renamed (binding fix)
 
@@ -240,6 +246,119 @@ challenges can be solved without a system-wide deno/node install.
 - `PuppeteerSharp` (Chromium), `KarafunRemoteClient`, `BackgroundMusicService`
   are cross-platform.
 - `yt-dlp` download logic (universal binary).
+
+---
+
+## Karafun remote control (phase 2)
+
+After playback was working, the Karafun remote-control integration was debugged
+end-to-end on macOS. With the fixes below, the app connects to a Karafun room
+(verified with room 558891) and drives play / pause / resume / skip over the
+room's WebSocket. Sections E–F are findings; sections 10–14 are the changes.
+
+### E. karafun.com is behind an F5 Distributed Cloud JS challenge
+
+Connecting to a room needs the room's `kcs_url` — the WebSocket endpoint plus
+an auth token — which is embedded in the room page as a `const Settings = {...}`
+block. A plain HTTP client (system curl, `HttpClient`) never sees it:
+karafun.com serves an F5 "client challenge" shell to anything that doesn't
+execute JavaScript, and the real page only appears after the challenge resolves
+in a real browser. The room page is therefore fetched through the app's managed
+Puppeteer Chromium (change 10). For offline protocol analysis, headless
+Chromium's CLI (`--headless=new --dump-dom --virtual-time-budget=15000`) also
+breaks the challenge directly — that is how the wire protocol below was
+verified against Karafun's own client code.
+
+### F. Karafun's WebSocket protocol has no "resume" message
+
+Verified by reading Karafun's own room-page code (`webkcs.min.js` and the room
+app bundle, both fetched past the challenge):
+
+| Action | Wire message | Payload |
+| --- | --- | --- |
+| Play / resume | `remote.PlayRequest` | `{}` |
+| Pause | `remote.PauseRequest` | `{}` |
+| Skip | `remote.NextRequest` | `{}` |
+
+Karafun's own remote UI does exactly this — `play()` sends
+`remote.PlayRequest`, `pause()` sends `remote.PauseRequest`, `next()` sends
+`remote.NextRequest`, all with empty payloads, JSON wire format. Two
+consequences:
+
+- **There is no `remote.ResumeRequest`.** The message registry contains no such
+  type, and the server *silently ignores unknown message types* — no error, no
+  response. The client was sending `remote.ResumeRequest` when resuming, which
+  explains the run-log sequence `PauseResponse` → `State=Paused` →
+  `State=Playing` with nothing logged for the resume attempt: pause worked,
+  resume was a no-op. Fixed in change 11.
+- **There is no seek/position message either** — the registry has Pitch /
+  Tempo / TrackVolume / SongMod but nothing that moves the playhead. Dragging
+  the progress bar therefore cannot seek a remote Karafun song at the protocol
+  level; only the browser-automation mode (`KarafunAutomator.Seek`, which
+  drives the player UI in a real browser) can seek.
+
+### 10. `Web/BrowserProviderNode.cs` + `Web/KarafunRemoteClient.cs` — settings fetch through a real browser
+
+- New `IBrowserProviderNode.FetchPageHtmlAsync(url)` — spins up a dedicated
+  transient **headless** Chromium with its own profile dir
+  (`user://headless_fetch_profile`, so it doesn't fight the status-check or
+  playback browsers over Chromium's profile lock), serialized by a semaphore
+  so fetches don't overlap. Navigates with `WaitUntilNavigation.Networkidle2`
+  and tolerates `WaitTaskTimeoutException` / `NavigationException` (network
+  idle may never settle past the challenge), then returns the page content.
+- `KarafunRemoteClient` no longer hardcodes an HTTP fetch: it takes a settable
+  `PageHtmlFetcher` (`Func<string, CancellationToken, Task<string>>`) and uses
+  it when set. The provider wires it in `Initialize()`:
+  `PageHtmlFetcher = (url, ct) => BrowserProvider.FetchPageHtmlAsync(url, ct)`.
+  The injection keeps the client unit-testable without a browser.
+- Note: the `kcs_url` embeds the auth token (`?t=...`), so it is deliberately
+  not logged in the new code paths.
+
+### 11. `Web/KarafunRemoteModels.cs` — resume sends `remote.PlayRequest`
+
+`KarafunMessageTypes.ResumeRequest` / `ResumeResponse` now map to
+`"remote.PlayRequest"` / `"remote.PlayResponse"` (with a comment explaining
+why, per finding [F](#f-karafuns-websocket-protocol-has-no-resume-message)).
+`ResumeAsync` keeps its shape; the server answers with `remote.PlayResponse`
+and the state change arrives through the usual `remote.StatusEvent`.
+
+### 12. `RootController.cs` — skip now propagates for remote Karafun items
+
+Songs added from the search tab are queued as `ItemType.KarafunRemote` (the
+Karafun song ID lives in `Identifier`), but the skip button's guard only
+matched `ItemType.KarafunWeb` — so `NextRequest` was never sent and Karafun
+kept playing the skipped song underneath (most visible when the skipped song
+was the last in the queue). The guard now accepts both types, matching the
+pattern the play path already uses:
+
+```csharp
+if (nowPlaying?.ItemType is ItemType.KarafunWeb or ItemType.KarafunRemote
+    && KarafunRemoteProvider.IsConnected)
+```
+
+### 13. `RootController.cs` — Karafun errors surfaced in the log
+
+`IKarafunRemoteProviderNode.ErrorOccurred` (server-side errors plus
+validation failures such as an empty or malformed room code) was not consumed
+anywhere. `SetupStartTab` now subscribes and logs every error via `GD.PrintErr`,
+so silent failures show up in the log file.
+
+### 14. Pulsing-background settings toggle
+
+The `// TODO: make this a settings toggle` on the display screen's shader is
+done:
+
+- `Settings.PulsingBackgroundEnabled` (default `true`), persisted with the
+  rest of the settings.
+- New checkbox in the setup tab ("Pulsing background on display screen while
+  idle: Enabled"), following the `BgMusicEnabledCheckBox` pattern (`[Node]` +
+  `[Signal]` + a `SetPulsingBackgroundUIValue` using `SetPressedNoSignal`).
+- `IDisplayScreen.SetPulsingBackgroundEnabled(bool)` gates the shader on the
+  next-up and empty-queue screens and applies immediately if an idle screen is
+  currently showing. The shader stays hidden during playback regardless —
+  that is the GPU-cost decision from section 6, not the toggle.
+- `RootController.SetupStartTab` wires the signal (save + apply) and seeds
+  both the checkbox and the display screen from the saved setting at startup.
 
 ---
 

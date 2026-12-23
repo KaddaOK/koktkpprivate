@@ -19,6 +19,7 @@ public interface ISetupTab: IMarginContainer
     event SetupTab.KarafunRoomCodeChangedEventHandler KarafunRoomCodeChanged;
     event SetupTab.KarafunConnectRequestedEventHandler KarafunConnectRequested;
     event SetupTab.KarafunLaunchWebPlayerRequestedEventHandler KarafunLaunchWebPlayerRequested;
+    event SetupTab.PulsingBackgroundToggleEventHandler PulsingBackgroundToggle;
 
     void SetBgMusicItemsUIValues(List<string> bgMusicFiles);
     void SetBgMusicEnabledUIValue(bool enabled);
@@ -28,6 +29,7 @@ public interface ISetupTab: IMarginContainer
     void SetCountdownLengthSecondsUIValue(int countdownLengthSeconds);
     void SetKarafunRoomCodeUIValue(string roomCode);
     void SetKarafunConnectionStatusUIValue(KarafunRemoteConnectionStatus status);
+    void SetPulsingBackgroundUIValue(bool enabled);
 }
 
 [Meta(typeof(IAutoNode))]
@@ -62,6 +64,7 @@ public partial class SetupTab : MarginContainer, ISetupTab
     [Node] private Button KarafunConnectButton { get; set; } = default!;
     [Node] private Label KarafunStatusLabel { get; set; } = default!;
     [Node] private Button LaunchKarafunWebButton { get; set; } = default!;
+    [Node] private CheckBox PulsingBackgroundEnabledCheckBox { get; set; } = default!;
     #endregion
 
     #region Signals
@@ -76,6 +79,7 @@ public partial class SetupTab : MarginContainer, ISetupTab
     [Signal] public delegate void KarafunRoomCodeChangedEventHandler(string roomCode);
     [Signal] public delegate void KarafunConnectRequestedEventHandler(string roomCode);
     [Signal] public delegate void KarafunLaunchWebPlayerRequestedEventHandler();
+    [Signal] public delegate void PulsingBackgroundToggleEventHandler(bool enabled);
 
     #endregion
 
@@ -99,6 +103,9 @@ public partial class SetupTab : MarginContainer, ISetupTab
         KarafunRoomCodeLineEdit.TextChanged += (text) => EmitSignal(SignalName.KarafunRoomCodeChanged, text);
         KarafunConnectButton.Pressed += () => EmitSignal(SignalName.KarafunConnectRequested, KarafunRoomCodeLineEdit.Text);
         LaunchKarafunWebButton.Pressed += () => EmitSignal(SignalName.KarafunLaunchWebPlayerRequested);
+        
+        // Display screen pulsing background
+        PulsingBackgroundEnabledCheckBox.Toggled += (enabled) => EmitSignal(SignalName.PulsingBackgroundToggle, enabled);
     }
 
     private void BgMusicItemListGuiInput(InputEvent @event)
@@ -180,6 +187,11 @@ public partial class SetupTab : MarginContainer, ISetupTab
             KarafunConnectButton.Disabled = !buttonEnabled;
             KarafunConnectButton.Text = status == KarafunRemoteConnectionStatus.Connected ? "Disconnect" : "Connect";
         }).CallDeferred();
+    }
+
+    public void SetPulsingBackgroundUIValue(bool enabled)
+    {
+        PulsingBackgroundEnabledCheckBox.SetPressedNoSignal(enabled);
     }
 
 	private void UpdateMonitorWarning(int selectedMonitor)

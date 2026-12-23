@@ -15,6 +15,14 @@ public partial class Settings
     public List<string> BgMusicFiles { get; set; } = new List<string>();
     
     /// <summary>
+    /// Whether the display screen shows the pulsing background shader while idle
+    /// (next-up and empty-queue screens). It is always hidden while a song is
+    /// playing, because the shader re-renders every frame and competes with
+    /// playback for GPU time.
+    /// </summary>
+    public bool PulsingBackgroundEnabled { get; set; } = true;
+    
+    /// <summary>
     /// The six-digit room code for connecting to Karafun's remote control.
     /// This is displayed in the Karafun web player and allows remote control of playback.
     /// </summary>

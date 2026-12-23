@@ -699,8 +699,11 @@ IProvide<IDisplayScreen>
 			{
 				var nowPlaying = _queueManagement.NowPlaying;
 				
-				// If Karafun is playing via remote control, send NextRequest
-				if (nowPlaying?.ItemType == ItemType.KarafunWeb && KarafunRemoteProvider.IsConnected)
+				// If Karafun is playing via remote control, send NextRequest.
+				// Queue items added from search results are ItemType.KarafunRemote
+				// (the song ID lives in Identifier); KarafunWeb items are legacy/alternate.
+				if (nowPlaying?.ItemType is ItemType.KarafunWeb or ItemType.KarafunRemote
+				    && KarafunRemoteProvider.IsConnected)
 				{
 					GD.Print("Skipping Karafun song via remote control");
 					await KarafunRemoteProvider.SkipAsync();
@@ -1011,6 +1014,21 @@ IProvide<IDisplayScreen>
 		{
 			Callable.From(() => SetupTab.SetKarafunConnectionStatusUIValue(status)).CallDeferred();
 		};
+		
+		// Surface Karafun remote errors (server-side errors and validation failures
+		// such as an invalid room code) in the log file
+		KarafunRemoteProvider.ErrorOccurred += (error) =>
+		{
+			GD.PrintErr($"Karafun remote error: {error}");
+		};
+		
+		// Display screen pulsing background toggle
+		SetupTab.PulsingBackgroundToggle += (enabled) =>
+		{
+			Settings.PulsingBackgroundEnabled = enabled;
+			Settings.SaveToDisk(FileWrapper);
+			DisplayScreen.SetPulsingBackgroundEnabled(enabled);
+		};
 
 		SetupTab.SetBgMusicItemsUIValues(Settings.BgMusicFiles);
 		SetupTab.SetBgMusicEnabledUIValue(Settings.BgMusicEnabled);
@@ -1020,6 +1038,8 @@ IProvide<IDisplayScreen>
 		SetupTab.SetCountdownLengthSecondsUIValue(Settings.CountdownLengthSeconds);
 		SetupTab.SetKarafunRoomCodeUIValue(Settings.KarafunRoomCode);
 		SetupTab.SetKarafunConnectionStatusUIValue(KarafunRemoteProvider.ConnectionStatus);
+		SetupTab.SetPulsingBackgroundUIValue(Settings.PulsingBackgroundEnabled);
+		DisplayScreen.SetPulsingBackgroundEnabled(Settings.PulsingBackgroundEnabled);
 	}
 
 	#endregion

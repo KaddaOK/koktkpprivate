@@ -31,6 +31,7 @@ public interface IDisplayScreen : IWindow
     void PlayLocal(QueueItem item);
     void SeekLocal(long positionMs);
     void CancelIfPlaying();
+    void SetPulsingBackgroundEnabled(bool enabled);
 
     // TODO: doesn't belong here
     Task GeneratePluginsCache();
@@ -77,6 +78,13 @@ public partial class DisplayScreen : Window, IDisplayScreen
 
     private IVlcMp4Player VlcMp4Player { get; set; } // TODO: this properly
 
+    /// <summary>
+    /// Whether the pulsing background shader should be visible on idle screens
+    /// (next-up / empty queue). Controlled by Settings.PulsingBackgroundEnabled.
+    /// The shader is always hidden while a song is playing (GPU cost).
+    /// </summary>
+    private bool _pulsingBackgroundEnabled = true;
+
     public void OnReady()
     {
         // Hand the player this window so it can embed video output into it directly,
@@ -114,8 +122,8 @@ public partial class DisplayScreen : Window, IDisplayScreen
 
         // The pulsing background shader re-renders every frame and competes with
         // playback for GPU time (very expensive on macOS), so hide it while
-        // anything is playing. ShowNextUp / ShowEmptyQueueScreen bring it back.
-        // TODO: make this a settings toggle instead of always-on during playback.
+        // anything is playing. ShowNextUp / ShowEmptyQueueScreen bring it back
+        // (if enabled via the Settings toggle).
         PulsingBackground.Visible = false;
 
         if (item.ItemType == ItemType.LocalMp3G || item.ItemType == ItemType.LocalMp3GZip)
@@ -213,8 +221,19 @@ public partial class DisplayScreen : Window, IDisplayScreen
         BgMusicPlayingListing.Visible = true;
         TemporarilyDismissLabel.Visible = true;
         CdgRendererNode.Visible = false;
-        PulsingBackground.Visible = true;
+        PulsingBackground.Visible = _pulsingBackgroundEnabled;
         ShowDisplayScreen();
+    }
+    
+    public void SetPulsingBackgroundEnabled(bool enabled)
+    {
+        _pulsingBackgroundEnabled = enabled;
+        
+        // Apply immediately if an idle screen is currently showing
+        if (NextUpScene.Visible || EmptyQueueScene.Visible)
+        {
+            PulsingBackground.Visible = enabled;
+        }
     }
 
     public void UpdateLaunchCountdownSecondsRemaining(int secondsRemaining)
@@ -257,7 +276,7 @@ public partial class DisplayScreen : Window, IDisplayScreen
         BgMusicPlayingListing.Visible = true;
         TemporarilyDismissLabel.Visible = true;
         CdgRendererNode.Visible = false;
-        PulsingBackground.Visible = true;
+        PulsingBackground.Visible = _pulsingBackgroundEnabled;
         ShowDisplayScreen();
     }
 

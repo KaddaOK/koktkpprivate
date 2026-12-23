@@ -630,6 +630,8 @@ public class KarafunRemoteClient : IKarafunRemoteClient
             return false;
         }
         
+        // Karafun resumes via remote.PlayRequest (there is no ResumeRequest in the
+        // protocol); KarafunMessageTypes.ResumeRequest maps to that wire type.
         var request = new
         {
             id = GetNextMessageId(),

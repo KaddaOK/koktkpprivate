@@ -344,8 +344,13 @@ public static class KarafunMessageTypes
     public const string AddToQueueResponse = "remote.AddToQueueResponse";
     public const string PauseRequest = "remote.PauseRequest";
     public const string PauseResponse = "remote.PauseResponse";
-    public const string ResumeRequest = "remote.ResumeRequest";
-    public const string ResumeResponse = "remote.ResumeResponse";
+    // NOTE: Karafun's protocol has no "resume" message — resuming playback is done
+    // by sending remote.PlayRequest (verified against Karafun's own room-page JS:
+    // play() sends remote.PlayRequest, pause() sends remote.PauseRequest).
+    // Karafun silently ignores unknown message types, so the old
+    // "remote.ResumeRequest" value produced no response and no error.
+    public const string ResumeRequest = "remote.PlayRequest";
+    public const string ResumeResponse = "remote.PlayResponse";
     public const string NextRequest = "remote.NextRequest";
     public const string NextResponse = "remote.NextResponse";
     
