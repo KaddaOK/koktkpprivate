@@ -57,11 +57,6 @@ public interface IKarafunRemoteProviderNode : INode
     Task DisconnectAsync();
     
     /// <summary>
-    /// Queue a song by extracting the ID from a performance URL
-    /// </summary>
-    Task<bool> QueueSongFromUrlAsync(string performanceUrl, string singerName, CancellationToken cancellationToken = default);
-    
-    /// <summary>
     /// Queue a song by its ID
     /// </summary>
     Task<bool> QueueSongAsync(int songId, string singerName, CancellationToken cancellationToken = default);
@@ -163,26 +158,6 @@ public partial class KarafunRemoteProviderNode : Node, IKarafunRemoteProviderNod
         await _remoteClient.DisconnectAsync();
     }
     
-    /// <summary>
-    /// Extract the song ID from a Karafun performance URL and queue the song
-    /// </summary>
-    /// <param name="performanceUrl">URL like https://www.karafun.com/karaoke/the-platters/the-great-pretender/9851.html</param>
-    /// <param name="singerName">Name of the singer</param>
-    /// <param name="cancellationToken">Cancellation token</param>
-    /// <returns>True if successful</returns>
-    public async Task<bool> QueueSongFromUrlAsync(string performanceUrl, string singerName, CancellationToken cancellationToken = default)
-    {
-        var songId = ExtractSongIdFromUrl(performanceUrl);
-        if (songId == null)
-        {
-            GD.PrintErr($"Could not extract song ID from URL: {performanceUrl}");
-            ErrorOccurred?.Invoke("Could not extract song ID from URL");
-            return false;
-        }
-        
-        return await QueueSongAsync(songId.Value, singerName, cancellationToken);
-    }
-    
     public async Task<bool> QueueSongAsync(int songId, string singerName, CancellationToken cancellationToken = default)
     {
         if (!IsConnected)
@@ -226,40 +201,6 @@ public partial class KarafunRemoteProviderNode : Node, IKarafunRemoteProviderNod
         }
         
         return await _remoteClient.SkipAsync(cancellationToken);
-    }
-    
-    /// <summary>
-    /// Extract song ID from Karafun URL.
-    /// Format: https://www.karafun.com/web/?song=36600
-    /// </summary>
-    private static int? ExtractSongIdFromUrl(string url)
-    {
-        if (string.IsNullOrWhiteSpace(url))
-            return null;
-        
-        try
-        {
-            var uri = new Uri(url);
-            
-            // Check for new format: ?song=ID
-            var query = uri.Query;
-            if (query.Contains("song="))
-            {
-                var match = System.Text.RegularExpressions.Regex.Match(query, @"[?&]song=(\d+)");
-                if (match.Success && int.TryParse(match.Groups[1].Value, out int songId))
-                {
-                    return songId;
-                }
-            }
-            
-            GD.PrintErr($"Could not extract song ID from URL: {url}");
-            return null;
-        }
-        catch (Exception ex)
-        {
-            GD.PrintErr($"Error parsing Karafun URL: {ex.Message}");
-            return null;
-        }
     }
     
     public override void _ExitTree()

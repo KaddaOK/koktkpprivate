@@ -701,8 +701,8 @@ IProvide<IDisplayScreen>
 				
 				// If Karafun is playing via remote control, send NextRequest.
 				// Queue items added from search results are ItemType.KarafunRemote
-				// (the song ID lives in Identifier); KarafunWeb items are legacy/alternate.
-				if (nowPlaying?.ItemType is ItemType.KarafunWeb or ItemType.KarafunRemote
+				// (the song ID lives in Identifier).
+				if (nowPlaying?.ItemType == ItemType.KarafunRemote
 				    && KarafunRemoteProvider.IsConnected)
 				{
 					GD.Print("Skipping Karafun song via remote control");
@@ -879,7 +879,7 @@ IProvide<IDisplayScreen>
 			return false;
 		}
 
-		return _queueManagement.NowPlaying.ItemType is ItemType.KarafunWeb or ItemType.KarafunRemote;
+		return _queueManagement.NowPlaying.ItemType == ItemType.KarafunRemote;
 	}
 
 	private void StartIndeterminateKarafunProgress()

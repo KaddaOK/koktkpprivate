@@ -61,7 +61,7 @@ public class SessionPrepWizardLogicTests
         {
             new() { ItemType = ItemType.LocalMp4 },
             new() { ItemType = ItemType.Youtube },
-            new() { ItemType = ItemType.KarafunWeb }
+            new() { ItemType = ItemType.KarafunRemote }
         };
         
         var result = SessionPrepWizardLogic.GetRequiredServicesFromQueue(items, QueueRestoreOption.StartFresh);
@@ -78,7 +78,7 @@ public class SessionPrepWizardLogicTests
         {
             new() { ItemType = ItemType.LocalMp4 },
             new() { ItemType = ItemType.Youtube },
-            new() { ItemType = ItemType.KarafunWeb }
+            new() { ItemType = ItemType.KarafunRemote }
         };
         
         var result = SessionPrepWizardLogic.GetRequiredServicesFromQueue(items, QueueRestoreOption.YesAll);
@@ -93,7 +93,7 @@ public class SessionPrepWizardLogicTests
     {
         var items = new List<SavedQueueItemInfo>
         {
-            new() { ItemType = ItemType.KarafunWeb },  // First item, should be skipped
+            new() { ItemType = ItemType.KarafunRemote },  // First item, should be skipped
             new() { ItemType = ItemType.Youtube },
             new() { ItemType = ItemType.LocalMp3G }
         };

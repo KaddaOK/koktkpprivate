@@ -328,11 +328,10 @@ Songs added from the search tab are queued as `ItemType.KarafunRemote` (the
 Karafun song ID lives in `Identifier`), but the skip button's guard only
 matched `ItemType.KarafunWeb` — so `NextRequest` was never sent and Karafun
 kept playing the skipped song underneath (most visible when the skipped song
-was the last in the queue). The guard now accepts both types, matching the
-pattern the play path already uses:
+was the last in the queue). The guard now matches the type actually in use:
 
 ```csharp
-if (nowPlaying?.ItemType is ItemType.KarafunWeb or ItemType.KarafunRemote
+if (nowPlaying?.ItemType == ItemType.KarafunRemote
     && KarafunRemoteProvider.IsConnected)
 ```
 
@@ -359,6 +358,50 @@ done:
   that is the GPU-cost decision from section 6, not the toggle.
 - `RootController.SetupStartTab` wires the signal (save + apply) and seeds
   both the checkbox and the display screen from the saved setting at startup.
+
+### 15. Deprecated `ItemType.KarafunWeb` removed entirely
+
+The legacy "Karafun via browser automation" queue type is gone. It reared up
+as an unintentional fallback: `PlayKarafunRemoteAsync` fell back to browser
+playback using `item.PerformanceLink`, which the search tab builds as
+`https://www.karafun.com/karaoke/{songId}/` — a URL that 404s (real Karafun
+performance URLs need the full slug, and the remote queue path is the intended
+one). When the remote wasn't connected (or queueing failed), the app silently
+navigated the controlled browser to that dead URL.
+
+Removed:
+
+- `ItemType.KarafunWeb` enum member. The remaining members now carry **explicit
+  values** (`KarafunRemote = 1` … `LocalMp4 = 5`) because `queue.json` stores
+  the enum as a number; renumbering would silently reinterpret old saved
+  queues. A stale `0` entry deserializes to an unknown type and is skipped
+  with an error log.
+- `PlayKarafunAsync`, `PlayKarafunViaBrowserAsync`, and the three fallback
+  calls in `PlayKarafunRemoteAsync`.
+- The `KarafunWeb` branches in the play/pause/resume/seek switches
+  (`PlaybackCoordinationService`), the skip guard and indeterminate-progress
+  gate (`RootController`), and the required-services switch
+  (`SessionPrepWizardState`).
+- Dead chain left behind: `IKarafunRemoteProviderNode.QueueSongFromUrlAsync`
+  (+ `ExtractSongIdFromUrl`), `IBrowserProviderNode.PlayKarafunUrl` /
+  `PauseKarafun` / `ResumeKarafun`, and `IKarafunAutomator.PlayKarafunUrl` /
+  `PauseKarafun` / `ResumeKarafun`.
+
+Behavior change: when a `KarafunRemote` item can't play (remote not connected,
+invalid song ID, or the queue command fails), the item is now **skipped with a
+`GD.PrintErr` log and the queue advances** (`PlaybackFinished` fires). It is
+no longer "rescued" by the browser fallback. The unknown-type default branch
+in `PlayBasedOnTypeAsync` also fires `PlaybackFinished` so a stale/corrupt
+entry can never stall the queue (previously it logged and left `NowPlaying`
+set forever).
+
+Kept on purpose: the **Launch Karafun Web Player** button (wizard Step 5 +
+setup tab) and `BrowserProviderNode.LaunchKarafunWebPlayer` /
+`KarafunAutomator.MonitorKarafunWebPlayer` — launching the player page is part
+of the remote-mode setup flow and is unrelated to the removed item type, as is
+the `KarafunWebPlayerLaunched` wizard flag. `KarafunAutomator.Seek` (the
+`.player__audio__bar` DOM write) also stays; it is the only Karafun position
+write and is only reachable when the controlled browser owns a Karafun page.
 
 ---
 

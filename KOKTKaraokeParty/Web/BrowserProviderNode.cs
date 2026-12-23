@@ -34,9 +34,6 @@ public interface IBrowserProviderNode : INode
     Task<Process> LaunchUncontrolledBrowser(params string[] sites); // Backward compatibility
     Task CloseControlledBrowser();
     Task PlayYoutubeUrl(string url, CancellationToken cancellationToken);
-    Task PlayKarafunUrl(string url, CancellationToken cancellationToken);
-    Task PauseKarafun();
-    Task ResumeKarafun();
     Task SeekKarafun(long positionMs);
     Task ToggleYoutubePlayback();
     Task SeekYouTube(long positionMs);
@@ -552,21 +549,6 @@ public partial class BrowserProviderNode : Node, IBrowserProviderNode
     public async Task SeekYouTube(long positionMs) => await _youtubeAutomator.Seek(_page, positionMs);
 
     public async Task ToggleYoutubePlayback() => await _youtubeAutomator.ToggleYoutubePlayback(_page);
-
-    public async Task PauseKarafun() => await _karafunAutomator.PauseKarafun(_page);
-    public async Task ResumeKarafun() => await _karafunAutomator.ResumeKarafun(_page);
-
-    public async Task PlayKarafunUrl(string url, CancellationToken cancellationToken)
-    {
-        if (string.IsNullOrWhiteSpace(url))
-        {
-            throw new ArgumentNullException(nameof(url));
-        }
-
-        await LaunchControlledBrowser(_settings);
-
-        await _karafunAutomator.PlayKarafunUrl(_page, url, cancellationToken);
-    }
 
     public async Task SeekKarafun(long positionMs) => await _karafunAutomator.Seek(_page, positionMs);
     

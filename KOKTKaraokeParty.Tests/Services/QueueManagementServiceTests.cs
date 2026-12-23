@@ -42,7 +42,7 @@ public class QueueManagementServiceTests(Node testScene) : TestClass(testScene)
             SongName = "Test Song",
             ArtistName = "Test Artist",
             CreatorName = "Test Creator",
-            ItemType = ItemType.KarafunWeb
+            ItemType = ItemType.KarafunRemote
         };
     }
 

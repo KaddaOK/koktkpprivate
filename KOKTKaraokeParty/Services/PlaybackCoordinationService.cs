@@ -93,9 +93,6 @@ public partial class PlaybackCoordinationService : Node
     {
         switch (item.ItemType)
         {
-            case ItemType.KarafunWeb:
-                await PlayKarafunAsync(item, cancellationToken);
-                break;
             case ItemType.KarafunRemote:
                 await PlayKarafunRemoteAsync(item, cancellationToken);
                 break;
@@ -108,7 +105,10 @@ public partial class PlaybackCoordinationService : Node
                 PlayLocal(item);
                 break;
             default:
-                GD.PrintErr($"Unknown item type: {item.ItemType}");
+                // Unknown type (e.g. a stale KarafunWeb entry from an old queue.json).
+                // Fire PlaybackFinished so the queue advances instead of stalling.
+                GD.PrintErr($"Unknown item type: {item.ItemType} — skipping item.");
+                PlaybackFinished?.Invoke(item);
                 break;
         }
     }
@@ -118,86 +118,33 @@ public partial class PlaybackCoordinationService : Node
         // KarafunRemote items have the song ID in the Identifier field
         if (!int.TryParse(item.Identifier, out int songId))
         {
-            GD.PrintErr($"Invalid song ID in KarafunRemote item: {item.Identifier}");
-            // Try to fall back to web playback if we have a performance link
-            if (!string.IsNullOrWhiteSpace(item.PerformanceLink))
-            {
-                await PlayKarafunAsync(item, cancellationToken);
-            }
+            GD.PrintErr($"Invalid song ID in KarafunRemote item: {item.Identifier} — skipping item.");
+            PlaybackFinished?.Invoke(item);
             return;
         }
-        
-        if (_karafunRemoteProvider.IsConnected)
-        {
-            GD.Print($"Using Karafun remote control to queue song ID {songId}");
-            var success = await _karafunRemoteProvider.QueueSongAsync(songId, item.SingerName, cancellationToken);
-            
-            if (!success)
-            {
-                GD.PrintErr("Failed to queue song via Karafun remote");
-                // Try to fall back to web playback if we have a performance link
-                if (!string.IsNullOrWhiteSpace(item.PerformanceLink))
-                {
-                    await PlayKarafunViaBrowserAsync(item, cancellationToken);
-                }
-                return;
-            }
-            
-            await WaitForKarafunRemotePlaybackToFinishAsync(cancellationToken);
-            GD.Print("Karafun remote playback finished.");
-            PlaybackFinished?.Invoke(item);
-        }
-        else
-        {
-            GD.PrintErr("Karafun remote not connected for KarafunRemote item type");
-            // Try to fall back to web playback if we have a performance link
-            if (!string.IsNullOrWhiteSpace(item.PerformanceLink))
-            {
-                await PlayKarafunViaBrowserAsync(item, cancellationToken);
-            }
-        }
-    }
 
-    private async Task PlayKarafunAsync(QueueItem item, CancellationToken cancellationToken)
-    {
-        // If the Karafun remote client is connected, use it to queue the song
-        // The user has already set up the web player on the display screen, so we just need to queue
-        if (_karafunRemoteProvider.IsConnected)
+        if (!_karafunRemoteProvider.IsConnected)
         {
-            GD.Print("Using Karafun remote control to queue song");
-            
-            // Queue the song via remote control - this will start playback on the already-open web player
-            var success = await _karafunRemoteProvider.QueueSongFromUrlAsync(item.PerformanceLink, item.SingerName, cancellationToken);
-            
-            if (!success)
-            {
-                GD.PrintErr("Failed to queue song via Karafun remote, falling back to browser automation");
-                // Fall back to browser automation
-                await PlayKarafunViaBrowserAsync(item, cancellationToken);
-                return;
-            }
-            
-            // Wait for playback to complete via remote status events
-            await WaitForKarafunRemotePlaybackToFinishAsync(cancellationToken);
-            
-            GD.Print("Karafun remote playback finished.");
+            GD.PrintErr("Karafun remote not connected — skipping Karafun song. Reconnect the remote and re-add the song.");
             PlaybackFinished?.Invoke(item);
+            return;
         }
-        else
+
+        GD.Print($"Using Karafun remote control to queue song ID {songId}");
+        var success = await _karafunRemoteProvider.QueueSongAsync(songId, item.SingerName, cancellationToken);
+
+        if (!success)
         {
-            // Fall back to legacy browser automation approach
-            await PlayKarafunViaBrowserAsync(item, cancellationToken);
+            GD.PrintErr("Failed to queue song via Karafun remote — skipping item.");
+            PlaybackFinished?.Invoke(item);
+            return;
         }
-    }
-    
-    private async Task PlayKarafunViaBrowserAsync(QueueItem item, CancellationToken cancellationToken)
-    {
-        Callable.From(() => _displayScreen.HideDisplayScreen()).CallDeferred();
-        await _browserProvider.PlayKarafunUrl(item.PerformanceLink, cancellationToken);
-        GD.Print("Karafun browser playback finished.");
+
+        await WaitForKarafunRemotePlaybackToFinishAsync(cancellationToken);
+        GD.Print("Karafun remote playback finished.");
         PlaybackFinished?.Invoke(item);
     }
-    
+
     private async Task WaitForKarafunRemotePlaybackToFinishAsync(CancellationToken cancellationToken)
     {
         // Wait for Karafun to indicate that the song has finished
@@ -307,17 +254,6 @@ public partial class PlaybackCoordinationService : Node
 
         switch (currentItem.ItemType)
         {
-            case ItemType.KarafunWeb:
-                // Prefer remote control if connected, otherwise fall back to browser
-                if (_karafunRemoteProvider.IsConnected)
-                {
-                    await _karafunRemoteProvider.PauseAsync();
-                }
-                else
-                {
-                    await _browserProvider.PauseKarafun();
-                }
-                break;
             case ItemType.KarafunRemote:
                 await _karafunRemoteProvider.PauseAsync();
                 break;
@@ -342,17 +278,6 @@ public partial class PlaybackCoordinationService : Node
 
         switch (currentItem.ItemType)
         {
-            case ItemType.KarafunWeb:
-                // Prefer remote control if connected, otherwise fall back to browser
-                if (_karafunRemoteProvider.IsConnected)
-                {
-                    await _karafunRemoteProvider.ResumeAsync();
-                }
-                else
-                {
-                    await _browserProvider.ResumeKarafun();
-                }
-                break;
             case ItemType.KarafunRemote:
                 await _karafunRemoteProvider.ResumeAsync();
                 break;
@@ -387,9 +312,12 @@ public partial class PlaybackCoordinationService : Node
                     Callable.From(() => _displayScreen.SeekLocal(positionMs)).CallDeferred();
                 }
                 break;
-            case ItemType.KarafunWeb:
             case ItemType.KarafunRemote:
-                // Note: Karafun remote control doesn't support seeking, fall back to browser if available
+                // Karafun remote control protocol has no seek message; only the
+                // controlled-browser Karafun page can be scrubbed (DOM write).
+                // In InstalledApp mode the progress slider is non-editable, so
+                // this path is only reachable when the controlled browser owns
+                // the Karafun player page.
                 _ = Task.Run(async () => await _browserProvider.SeekKarafun(positionMs));
                 break;
             case ItemType.LocalMp3G:

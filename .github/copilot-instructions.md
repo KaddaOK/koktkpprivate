@@ -10,7 +10,7 @@
 
 ## State & persistence
 - Settings live in Models/Settings.cs and are serialized to `user://settings.json`; changing a `Settings` flag (monitor, countdown, bg music, service toggles) must be followed by a `SaveToDisk` call from the same helper to keep the file in sync.
-- Queue state is persisted by QueueManagementService in `user://queue.json` via Utils helpers; the queue contains QueueItem instances (ItemType: KarafunWeb, KarafunRemote, Youtube, LocalMp3G, LocalMp3GZip, LocalMp4) so new queue-aware code needs to respect these types and the asynchronous YouTube download flag.
+- Queue state is persisted by QueueManagementService in `user://queue.json` via Utils helpers; the queue contains QueueItem instances (ItemType: KarafunRemote, Youtube, LocalMp3G, LocalMp3GZip, LocalMp4 — enum values are explicitly pinned because queue.json stores them as numbers; 0 is unused, formerly the removed KarafunWeb type) so new queue-aware code needs to respect these types and the asynchronous YouTube download flag.
 
 ## Session prep & display flow
 - SessionPrepWizard/Controls handles the multi-step flow described in Controls/SessionPrepWizard/SessionPrepWizard.cs, relying on WizardState/WizardLogic to decide whether to restore the queue, show monitor toggles, enable service checkboxes, run SessionPreparationService checks, and collect Karafun room codes before the main app unlocks.
@@ -18,7 +18,7 @@
 - BackgroundMusicService uses Settings, IDisplayScreen, and NAudio to fade in/out playlists saved in Settings.BgMusicFiles and to surface now-playing info to the display screen—hook into `UpdateBgMusicNowPlaying`/`UpdateBgMusicPaused` there if you need to show state on the display.
 
 ## Browser & remote automation
-- BrowserProviderNode (Web/BrowserProviderNode.cs) bootstraps PuppeteerSharp (`YoutubeAutomator`, `KarafunAutomator`), downloads Chromium into `user://browser`, checks YouTube/Karafun status, and exposes controlled/uncontrolled launch methods plus playback controls used by PlaybackCoordinationService for KarafunWeb and Youtube items.
+- BrowserProviderNode (Web/BrowserProviderNode.cs) bootstraps PuppeteerSharp (`YoutubeAutomator`, `KarafunAutomator`), downloads Chromium into `user://browser`, checks YouTube/Karafun status, and exposes controlled/uncontrolled launch methods plus playback controls used by PlaybackCoordinationService for Youtube items and Karafun web-player monitoring/seeking.
 - KarafunRemoteProviderNode (Web/KarafunRemoteProviderNode.cs) wraps KarafunRemoteClient, exposes Connect/Disconnect/Queue/Pause/Skip methods, validates 6-digit room codes, and feeds KarafunRemoteConnectionStatus/PlaybackState into PlaybackCoordinationService; prefer remote methods when `IsConnected` is true for smoother playback transitions.
 
 ## Local scanning & database

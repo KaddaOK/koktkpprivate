@@ -132,7 +132,6 @@ public static class SessionPrepWizardLogic
                 case ItemType.Youtube:
                     result.RequiresYouTube = true;
                     break;
-                case ItemType.KarafunWeb:
                 case ItemType.KarafunRemote:
                     result.RequiresKarafun = true;
                     break;
