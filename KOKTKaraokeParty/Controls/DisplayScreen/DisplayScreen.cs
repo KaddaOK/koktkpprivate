@@ -77,7 +77,9 @@ public partial class DisplayScreen : Window, IDisplayScreen
 
     public void OnReady()
     {
-        VlcMp4Player = new VlcMp4Player(); // TODO: this properly
+        // Hand the player this window so it can embed video output into it directly,
+        // instead of the old "second window in the window list" guess.
+        VlcMp4Player = new VlcMp4Player(this);
 
         VlcMp4Player.PlaybackFinished += (wasPlaying) => LocalPlaybackFinished?.Invoke(wasPlaying);
         VlcMp4Player.PlaybackProgress += (progressMs) => LocalPlaybackProgress?.Invoke(progressMs);

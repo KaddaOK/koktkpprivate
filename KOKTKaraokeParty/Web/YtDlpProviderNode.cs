@@ -206,7 +206,9 @@ public partial class YtDlpProviderNode : Node, IYtDlpProviderNode
 		else if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
 		{
 			var zipPath = destinationPath + ".zip";
-			downloadUrl = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-apple-darwin.zip";
+			// deno publishes separate x86_64 and aarch64 (Apple Silicon) builds for macOS
+			var appleDarwinArch = RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? "aarch64" : "x86_64";
+			downloadUrl = $"https://github.com/denoland/deno/releases/latest/download/deno-{appleDarwinArch}-apple-darwin.zip";
 			await DownloadFile(downloadUrl, zipPath);
 			ExtractDenoUnix(zipPath, destinationPath);
 			File.Delete(zipPath);

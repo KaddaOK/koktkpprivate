@@ -1,5 +1,6 @@
 using System;
-using System.Linq;
+using System.IO;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Godot;
@@ -13,9 +14,26 @@ public interface IVlcMp4Player : IItemPlayer
 
 public class VlcMp4Player : IVlcMp4Player
 {
+    private static readonly object LibVlcInitLock = new object();
+    private static bool libVlcInitialized;
+
+    // The Godot window this player embeds its video output into. It is handed to the
+    // player by its owner (e.g. DisplayScreen) instead of being guessed from the
+    // window list at playback time.
+    private readonly Window targetWindow;
+
     private IntPtr windowHandle;
     private MediaPlayer vlcMediaPlayer;
     private LibVLC libVLC;
+
+    public VlcMp4Player()
+    {
+    }
+
+    public VlcMp4Player(Window targetWindow)
+    {
+        this.targetWindow = targetWindow;
+    }
 
     public bool IsPlaying => vlcMediaPlayer?.IsPlaying ?? false;
 
@@ -30,6 +48,62 @@ public class VlcMp4Player : IVlcMp4Player
     public event PlaybackFinishedEventHandler PlaybackFinished;
     public event PlaybackProgressEventHandler PlaybackProgress;
     public event PlaybackDurationChangedEventHandler PlaybackDurationChanged;
+
+    // The native libvlc libraries have to be loaded before the first LibVLC instance
+    // is created. LibVLCSharp searches for them under <app dir>/libvlc/<platform-arch>/lib,
+    // which is exactly where the VideoLAN.LibVLC.Mac / VideoLAN.LibVLC.Windows NuGet
+    // packages place them (LibVLCSharp 3.10.x with LibVLC packages 3.1.3.2+ / 3.0.24+).
+    // On macOS this used to be skipped entirely, which made every new LibVLC() throw.
+    private static void EnsureLibVlcInitialized()
+    {
+        if (libVlcInitialized)
+        {
+            return;
+        }
+
+        lock (LibVlcInitLock)
+        {
+            if (libVlcInitialized)
+            {
+                return;
+            }
+
+            try
+            {
+                Core.Initialize();
+            }
+            catch (Exception ex)
+            {
+                GD.PrintErr($"Core.Initialize() failed with the default search paths: {ex.Message}");
+
+                // Fall back to pointing LibVLCSharp straight at the arch-specific folder.
+                string archFolder = OperatingSystem.IsWindows()
+                    ? RuntimeInformation.ProcessArchitecture switch
+                    {
+                        Architecture.X86 => "win-x86",
+                        Architecture.Arm64 => "win-arm64",
+                    _ => "win-x64"
+                    }
+                    : RuntimeInformation.ProcessArchitecture switch
+                    {
+                        Architecture.X64 => "osx-x64",
+                        Architecture.Arm64 => "osx-arm64",
+                        _ => null
+                    };
+
+                if (archFolder is null)
+                {
+                    throw;
+                }
+
+                var explicitDirectory = Path.Combine(AppContext.BaseDirectory, "libvlc", archFolder, "lib");
+                GD.Print($"Retrying Core.Initialize() with explicit path: {explicitDirectory}");
+                Core.Initialize(explicitDirectory);
+            }
+
+            libVlcInitialized = true;
+        }
+    }
 
     public Task Pause()
     {
@@ -82,16 +156,25 @@ public class VlcMp4Player : IVlcMp4Player
 
     public async Task GeneratePluginsCache()
     {
-        await Task.Run(() => new LibVLC("--reset-plugins-cache"));
+        await Task.Run(() =>
+        {
+            EnsureLibVlcInitialized();
+            using var pluginsCacheResetter = new LibVLC("--reset-plugins-cache");
+        });
     }
 
     public async Task InitializeVlc()
     {
-        await Task.Run(() => libVLC ??= new LibVLC());
+        await Task.Run(() =>
+        {
+            EnsureLibVlcInitialized();
+            libVLC ??= new LibVLC();
+        });
     }
 
     public async Task Start(string videoPath, CancellationToken cancellationToken)
     {
+        EnsureLibVlcInitialized();
         libVLC ??= new LibVLC();
         vlcMediaPlayer = new MediaPlayer(libVLC);
         // Create a new Media instance with the path to the video file
@@ -100,36 +183,9 @@ public class VlcMp4Player : IVlcMp4Player
         // force it to get the media's metadata (including duration, which it won't calculate otherwise)
         await media.Parse();
         PlaybackDurationChanged?.Invoke(media.Duration);
-        
-        // Set the window handle of the video player to the Godot window handle
-        // Something is real weird here, so we're going to loop through them and see what we can see
-        // TODO: This will break HARD if someone is adding a song while an mp4 starts playing because it will grab the wrong window handle!
-        // But for some reason there only ARE ever two windows, which I guess is the main one and whichever one last opened.
-        // Which is no good.
-        var windowList = DisplayServer.GetWindowList();
-        GD.Print($"Windows: {string.Join(',', windowList.Select(w => w.ToString()))}");
-        foreach (var windowDigit in windowList)
-        {
-            var hwnd = (IntPtr)DisplayServer.WindowGetNativeHandle(DisplayServer.HandleType.WindowHandle, windowDigit);
-            GD.Print($"Window {windowDigit} handle: {hwnd}");
-        }
 
-        // logically, window 0 is probably the main window.  we would just use the last one, but that will break if 
-        // someone is using the add song popup while something is about to play.  So what we will do for now is get 
-        // the *second* window handle... TODO: do something more robust than this, involving actual reference to the 
-        // window we want instead of guessing :/
-        if (windowList.Count() > 1)
-        {
-            windowHandle = (IntPtr)DisplayServer.WindowGetNativeHandle(DisplayServer.HandleType.WindowHandle, windowList.Skip(1).First());
-            GD.Print($"Selected window handle: {windowHandle}");
-        }
-        else
-        {
-            GD.PrintErr("Not enough windows were found!");
-        }
-       
-        // TODO: this will only work in Windows; I think we need to set .XWindow for Linux, and ihni about macOS
-        vlcMediaPlayer.Hwnd = windowHandle;
+        // Embed the video output into the Godot window this player belongs to
+        EmbedVideoInTargetWindow();
 
         // Play the video
         CurrentPath = videoPath;
@@ -153,19 +209,51 @@ public class VlcMp4Player : IVlcMp4Player
 
         // Subscribe to the EndReached event so we can clean up and report back when the video ends
         vlcMediaPlayer.EndReached += MediaPlayerOnEndReached;
-        
-        try
-        {
-            GD.Print($"vlcMediaPlayer Hwnd: {vlcMediaPlayer.Hwnd}");
-        }
-        catch (Exception e)
-        {
-            GD.PrintErr($"Error getting window handle: {e.Message}");
-        }
 
+        GD.Print($"Video playback started for {CurrentPath} (IsPlaying: {vlcMediaPlayer.IsPlaying})");
 
         // We can clean up the Media instance now
         media.Dispose();
+    }
+
+    // Embeds the video output into the native view/window of the target Godot window.
+    // Every platform needs a different native handle:
+    //   macOS:       NSView*    -> MediaPlayer.NsObject (DisplayServer.HandleType.WindowView)
+    //   Windows:     HWND       -> MediaPlayer.Hwnd     (DisplayServer.HandleType.WindowHandle)
+    //   Linux (X11): X11 window -> MediaPlayer.XWindow  (DisplayServer.HandleType.WindowHandle)
+    private void EmbedVideoInTargetWindow()
+    {
+        if (targetWindow is null)
+        {
+            GD.PrintErr("VlcMp4Player was created without a target window; the video will be audio-only.");
+            return;
+        }
+
+        var handleType = OperatingSystem.IsMacOS()
+            ? DisplayServer.HandleType.WindowView
+            : DisplayServer.HandleType.WindowHandle;
+
+        windowHandle = (IntPtr)DisplayServer.WindowGetNativeHandle(handleType, targetWindow.GetWindowId());
+        if (windowHandle == IntPtr.Zero)
+        {
+            GD.PrintErr($"Could not get a native handle for target window {targetWindow.GetWindowId()}; the video will be audio-only.");
+            return;
+        }
+
+        GD.Print($"Embedding video into window {targetWindow.GetWindowId()} (native handle {windowHandle})");
+
+        if (OperatingSystem.IsMacOS())
+        {
+            vlcMediaPlayer.NsObject = windowHandle;
+        }
+        else if (OperatingSystem.IsWindows())
+        {
+            vlcMediaPlayer.Hwnd = windowHandle;
+        }
+        else if (OperatingSystem.IsLinux())
+        {
+            vlcMediaPlayer.XWindow = (uint)windowHandle;
+        }
     }
 
     private async void MediaPlayerOnEndReached(object sender, EventArgs e)
