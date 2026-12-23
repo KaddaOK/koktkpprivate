@@ -87,6 +87,10 @@ public partial class KarafunRemoteProviderNode : Node, IKarafunRemoteProviderNod
 {
     public override void _Notification(int what) => this.Notify(what);
     
+    #region Dependencies
+    [Dependency] public IBrowserProviderNode BrowserProvider => this.DependOn<IBrowserProviderNode>();
+    #endregion
+    
     private IKarafunRemoteClient _remoteClient;
     
     public event Action<KarafunRemoteConnectionStatus> ConnectionStatusChanged;
@@ -99,7 +103,13 @@ public partial class KarafunRemoteProviderNode : Node, IKarafunRemoteProviderNod
     
     public void Initialize()
     {
-        _remoteClient = new KarafunRemoteClient();
+        _remoteClient = new KarafunRemoteClient
+        {
+            // karafun.com sits behind an F5 JS bot challenge; fetch the room page
+            // through the app's managed browser so the challenge resolves.
+            // BrowserProvider resolves lazily via AutoInject when the fetch runs.
+            PageHtmlFetcher = (url, cancellationToken) => BrowserProvider.FetchPageHtmlAsync(url, cancellationToken)
+        };
         SetupEventHandlers();
     }
     

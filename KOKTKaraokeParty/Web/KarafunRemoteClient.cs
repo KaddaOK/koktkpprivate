@@ -115,6 +115,15 @@ public class KarafunRemoteClient : IKarafunRemoteClient
     private int _nextMessageId = 1;
     private readonly object _messageLock = new object();
     
+    /// <summary>
+    /// Optional callback that fetches a page's HTML via a real browser.
+    /// karafun.com sits behind an F5 Distributed Cloud JS challenge; plain HTTP
+    /// clients (curl/HttpClient) only receive the challenge shell, so the host app
+    /// wires this to its managed Chromium (see KarafunRemoteProviderNode).
+    /// When null or failing, fetching falls back to system curl.
+    /// </summary>
+    public Func<string, CancellationToken, Task<string>> PageHtmlFetcher { get; set; }
+    
     public event Action<KarafunRemoteConnectionStatus> ConnectionStatusChanged;
     public event Action<KOKTKaraokeParty.Web.KarafunStatus> StatusChanged;
     public event Action<KarafunQueue> QueueChanged;
@@ -252,8 +261,27 @@ public class KarafunRemoteClient : IKarafunRemoteClient
         var url = $"{KarafunBaseUrl}/{roomCode}/";
         GD.Print($"Fetching settings from {url}");
 
-        // var html = await FetchViaHttpClient(url, cancellationToken);
-        var html = await FetchViaSystemCurl(url, cancellationToken);
+        string html = null;
+
+        // Preferred: fetch through a real browser so karafun.com's F5 JS challenge
+        // resolves; plain HTTP clients only get the challenge shell (no Settings block).
+        if (PageHtmlFetcher != null)
+        {
+            try
+            {
+                html = await PageHtmlFetcher(url, cancellationToken);
+            }
+            catch (Exception ex)
+            {
+                GD.PrintErr($"Browser fetch of {url} failed, falling back to curl: {ex.Message}");
+            }
+        }
+
+        if (string.IsNullOrEmpty(html))
+        {
+            // var html = await FetchViaHttpClient(url, cancellationToken);
+            html = await FetchViaSystemCurl(url, cancellationToken);
+        }
 
         // Extract: const Settings = { ... };
         var match = Regex.Match(

@@ -16,6 +16,13 @@ public interface IBrowserProviderNode : INode
     void Initialize();
     void SetSettings(Settings settings);
     Task CheckStatus(bool checkYouTube = true, bool checkKarafun = true);
+    /// <summary>
+    /// Fetches a page's HTML using the managed headless browser.
+    /// Needed for sites behind a JS bot challenge (e.g. karafun.com's F5
+    /// Distributed Cloud challenge): plain HTTP clients (curl, HttpClient)
+    /// only receive the challenge shell, while a real Chromium passes through.
+    /// </summary>
+    Task<string> FetchPageHtmlAsync(string url, CancellationToken cancellationToken = default);
     event BrowserAvailabilityStatusEventHandler BrowserAvailabilityStatusChecked;
     event YouTubeStatusEventHandler YouTubeStatusChecked;
     event KarafunStatusEventHandler KarafunStatusChecked;
@@ -68,6 +75,9 @@ public partial class BrowserProviderNode : Node, IBrowserProviderNode
     private CancellationTokenSource _karafunMonitoringCts;
     private IBrowserFetcher _browserFetcher;
     private Settings _settings;
+    // Serializes browser-based page fetches so two concurrent fetches can't try to
+    // launch Chromium against the same user-data dir (Chromium's profile lock).
+    private readonly SemaphoreSlim _fetchPageHtmlGate = new SemaphoreSlim(1, 1);
 
     public event BrowserAvailabilityStatusEventHandler BrowserAvailabilityStatusChecked;
     public event YouTubeStatusEventHandler YouTubeStatusChecked;
@@ -233,7 +243,63 @@ public partial class BrowserProviderNode : Node, IBrowserProviderNode
         }
     }
 
-    private async Task<IBrowser> CreateBrowser(string executablePath, bool isHeadless = false, int monitorId = 0)
+    public async Task<string> FetchPageHtmlAsync(string url, CancellationToken cancellationToken = default)
+    {
+        // karafun.com (and some other sites) sit behind an F5 Distributed Cloud JS
+        // "client challenge": plain HTTP clients (curl, HttpClient) receive a small
+        // challenge shell instead of the real page, but a real Chromium passes the
+        // challenge transparently. Fetch through the managed browser so the caller
+        // gets the real HTML (e.g. the room page's `const Settings = {...}` block).
+        await _fetchPageHtmlGate.WaitAsync(cancellationToken);
+        try
+        {
+            var executablePath = await EnsureBrowser();
+
+            // Use a dedicated user-data dir so this browser doesn't fight the
+            // status-check or playback browsers over Chromium's profile lock.
+            var userDataDir = ProjectSettings.GlobalizePath("user://headless_fetch_profile");
+            Directory.CreateDirectory(userDataDir);
+
+            GD.Print($"Fetching page HTML via headless browser: {url}");
+            var browser = await CreateBrowser(executablePath, true, 0, userDataDir);
+            try
+            {
+                var page = await browser.NewPageAsync();
+                await page.SetBypassCSPAsync(true);
+
+                try
+                {
+                    await page.GoToAsync(url, WaitUntilNavigation.Networkidle2);
+                }
+                catch (Exception ex) when (ex is WaitTaskTimeoutException or NavigationException)
+                {
+                    // Network idle may never settle (challenge reloads, websockets, etc.),
+                    // but the page content may still be usable.
+                    GD.Print($"Navigation to {url} did not complete cleanly ({ex.Message}); checking content anyway.");
+                }
+
+                return await page.GetContentAsync();
+            }
+            finally
+            {
+                try
+                {
+                    await browser.CloseAsync();
+                    await browser.DisposeAsync();
+                }
+                catch (Exception ex)
+                {
+                    GD.PrintErr($"Error closing fetch browser: {ex.Message}");
+                }
+            }
+        }
+        finally
+        {
+            _fetchPageHtmlGate.Release();
+        }
+    }
+
+    private async Task<IBrowser> CreateBrowser(string executablePath, bool isHeadless = false, int monitorId = 0, string userDataDir = null)
     {
         try
         {
@@ -267,7 +333,7 @@ public partial class BrowserProviderNode : Node, IBrowserProviderNode
                     "--enable-automation", // Disable the "Chrome is being controlled by automated test software" notification
                     "--enable-blink-features=IdleDetection" // May or may not get some message about that
                 },
-                UserDataDir = GetBrowserUserProfileDir() // Path to store user session
+                UserDataDir = userDataDir ?? GetBrowserUserProfileDir() // Path to store user session
             });
         }
         catch (ProcessException ex)
