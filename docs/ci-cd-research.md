@@ -1,0 +1,243 @@
+# CI/CD Research Notes — GitHub Actions for KOKT Karaoke Party
+
+Research log for reviving automated build/package/release workflows (Windows + macOS).
+Last updated: 2026-12-23. All source-level claims verified against the **Godot 4.4.1-stable**
+tag unless noted.
+
+---
+
+## 1. Why the previous CI attempt failed
+
+The old workflows (branch `github-actions-temp`, Nov 2025, and the current copies on
+`mac_os`) had several independent problems:
+
+1. **`actions/create-release@v1` is deprecated and dead.** It was archived in 2022 and no
+   longer works on modern runners. The release job could never have succeeded.
+2. **Manual `curl` asset uploads were broken.** The loop posted to
+   `uploads.github.com/.../assets?name=...` using the *create-release output id*, but that
+   action never produced output (it was already dead), and the upload API requires the
+   `Content-Type: application/octet-stream` + `?name=` combination against the
+   *upload_url returned by the release API* — fragile and unmaintained.
+3. **Windows-only matrix.** macOS/Linux entries were commented out "once deployment
+   targets are tested" — they never were.
+4. **Triggers limited to `main`/`develop`.** Feature branches (e.g. `mac_os`) never
+   exercised the workflows, so breakage went unnoticed.
+5. **Stale action majors.** The old files pinned `actions/checkout@v4`,
+   `setup-dotnet@v4`, `upload-artifact@v4` (current: v7 / v6 / v7 respectively — see §5).
+
+What *was* right: the export step itself. The old workflow ran `dotnet build` and then
+`godot --headless --export-release`, which looks redundant but is actually fine — see §2.
+
+---
+
+## 2. How Godot 4.4.1 C# export actually works (source-verified)
+
+Verified in `modules/mono/editor/GodotTools/GodotTools/Export/ExportPlugin.cs`,
+`Build/BuildManager.cs`, `Build/BuildSystem.cs`, `Internals/GodotSharpDirs.cs`
+(all @ 4.4.1-stable).
+
+### 2.1 Headless export builds the C# code automatically
+
+During `--export-release`, the mono export plugin calls
+`BuildManager.PublishProjectBlocking(...)` which runs, **per target architecture**:
+
+```
+dotnet publish <sln> -c ExportRelease -r <rid> --self-contained true <publishDir> ...
+```
+
+Key facts:
+
+- **Configuration is `ExportRelease`** (not `Release`). A standalone
+  `dotnet build --configuration Release` does *not* feed the export; the export performs
+  its own fresh publish. The standalone build is only a fast compile-check/cache-warmer.
+- **`restore: true`** is baked into the publish — NuGet restore happens automatically
+  during export. A separate `dotnet restore` step is still useful for the test job and
+  for faster incremental publishes.
+- **Self-contained: `--self-contained true` is hardcoded** (`BuildSystem.cs`
+  `BuildPublishArguments`). The exported app **bundles the .NET runtime** — end users do
+  NOT need .NET installed. (The old release notes claiming ".NET 8.0 Runtime required"
+  were wrong.)
+- Runtime identifiers per platform:
+  - Windows Desktop x86_64 → `win-x64`
+  - macOS universal → **two publishes**: `osx-x64` + `osx-arm64`
+  - Linux x86_64 → `linux-x64`
+
+### 2.2 Solution/csproj discovery
+
+`GodotSharpDirs.DetermineProjectLocation()`:
+
+- Assembly name: project setting `dotnet/project/assembly_name` → `KOKTKaraokeParty` ✔
+- Solution: `dotnet/project/solution_directory` + `{assembly_name}.sln`.
+  Our `project.godot` has `project/solution_directory="../"` →
+  repo-root `KOKTKaraokeParty.sln` ✔ (this setting is **required**; without it Godot
+  looks for the .sln next to `project.godot` and export fails with
+  "no solution file was found").
+- csproj: always expected next to `project.godot` → `KOKTKaraokeParty/KOKTKaraokeParty.csproj` ✔
+
+### 2.3 Where the assemblies land (`embed_build_outputs`)
+
+`ExportPlugin.cs` line ~217:
+
+```csharp
+bool embedBuildResults = ((bool)GetOption("dotnet/embed_build_outputs")
+                          || platform == Android) && platform != MacOS;
+```
+
+- Our presets set `dotnet/embed_build_outputs=false`, and on macOS embedding is
+  **impossible anyway** (hard-excluded).
+- With embedding off, every published file is added via `AddSharedObject(...)` into a
+  `data_{ProjectName}_{platform}_{arch}/` directory inside the export:
+  - **Windows** (`embed_pck=false`): `Game.exe` + `Game.pck` +
+    `data_KOKTKaraokeParty_windows_x86_64/` (assemblies + bundled runtime) — the whole
+    folder must ship together. Copying just the .exe produces the well-known
+    *"Unable to find the .NET assemblies directory"* error.
+  - **macOS**: everything lives inside the `.app` bundle under
+    `Contents/Resources/data_KOKTKaraokeParty_macos_{x86_64,arm64}/`.
+- **Consequence for CI:** artifact upload must capture the *entire* output directory
+  (Windows) or the produced `.zip` (macOS), never a single file.
+
+### 2.4 Windows `embed_pck` setting
+
+Windows preset has `binary_format/embed_pck=false` → .pck stays a separate file next to
+the .exe. That's fine as long as the release ZIP contains exe + pck + assemblies folder
+together. (The Linux preset uses `embed_pck=true` → single binary.)
+
+---
+
+## 3. macOS export & code signing (source-verified)
+
+Verified in `platform/macos/export/export_plugin.cpp` @ 4.4.1-stable.
+
+- `codesign/codesign` enum (from the source `switch`):
+  - `0` = disabled
+  - **`1` = built-in ad-hoc signing** ← what our preset uses. No certificate needed;
+    signs with `codesign -s -`. Works on CI runners with Xcode CLT (all GitHub macOS
+    runners have it).
+  - `2` = `rcodesign` — **rejected for C# projects** ("doesn't support signing
+    applications with embedded dynamic libraries (GDExtension or .NET)").
+- `export/distribution_type`: our preset = `1` (Distribution).
+- `notarization/notarization=0` → **no notarization**. Gatekeeper will quarantine the
+  app when downloaded; users must right-click → Open (or
+  `xattr -dr com.apple.quarantine KOKT*.app`) on first launch. This must be documented
+  in the release notes. Proper notarization would need an Apple Developer ID +
+  `secrets` (notary credentials) — out of scope for now.
+- The preset's `export_path` is a `.zip` (`../../temp/export/macos/test.zip`); the CLI
+  `--export-release "macOS" <path>` overrides it. Passing a path ending in `.zip`
+  produces a zipped `.app` — exactly what we want for releases.
+- `binary_format/architecture="universal"` → Godot publishes both arches and the
+  template produces one Universal 2 binary. **Buildable on any macOS runner** (arm64 or
+  x86_64); `macos-latest` (Apple Silicon) is fine.
+
+---
+
+## 4. Runner & toolchain facts
+
+| Item | Fact |
+|---|---|
+| `macos-latest` | Apple Silicon (arm64); as of mid-2026 the label tracks the newest stable image (macos-26 per actions/runner-images#14167). Xcode CLT incl. `codesign` preinstalled. |
+| `windows-latest` | Windows Server, x64. Godot mono Windows build runs fine headless. |
+| `ubuntu-latest` | Used for the test job only (tests are pure .NET; verified locally they pass without a Godot binary). |
+| Godot 4.4.1 macOS builds | Only a **universal** build exists for 4.4.1 (per-arch builds start at 4.8-beta1). `setup-godot` handles this automatically. |
+| Export templates | `include-templates: true` on setup-godot installs the **mono** templates (required for C# export). The mono tpz is ~1.1 GB; setup-godot caches it. |
+| .NET | Project targets `net8.0` (Godot.NET.Sdk 4.4.1). `DOTNET_VERSION: 8.0.x` is correct for tests; the export's publish uses whatever SDK the runner has (8.0.x is fine — SDK 8 can build net8.0). |
+| Local dotnet quirk | On this dev machine dotnet lives at `/usr/local/share/dotnet` and is **not on PATH**; export needs `DOTNET_ROOT` + PATH set (CI's setup-dotnet handles this). |
+
+---
+
+## 5. Action versions (checked 2026-12-23 via GitHub API)
+
+| Action | Old pin | Latest | Notes |
+|---|---|---|---|
+| `actions/checkout` | v4 | **v7.0.1** | `lfs: true` still supported |
+| `actions/setup-dotnet` | v4 | **v6.1.0** | |
+| `actions/upload-artifact` | v4 | **v7.0.2** | |
+| `actions/download-artifact` | v4 | **v8.0.2** | `merge-multiple: true` flattens dirs |
+| `actions/create-release` | v1 | — | **DEAD — remove** |
+| `softprops/action-gh-release` | — | **v3.1.0** | Replacement: creates release + uploads `files:` in one step. (v2.6.2 was the last v2; v3 runs on Node 24.) |
+| `chickensoft-games/setup-godot` | v2 | **v2.5.0** | Current major is v2; `use-dotnet` defaults to true, `include-templates` defaults to false (we set true). Adds `GODOT`/`GODOT4` to PATH. |
+
+---
+
+## 6. Design decisions for the new workflows
+
+1. **build.yml** — CI on push/PR to `main`, `develop`, **and all branches** (so feature
+   branches like `mac_os` get validated), plus `workflow_dispatch` for manual runs.
+   - Job 1: tests on `ubuntu-latest` (restore/build/test, upload results).
+   - Job 2: export matrix — Windows Desktop + macOS (universal), each uploading the
+     full output as an artifact. Linux stays commented (preset name is `"Linux"`, not
+     `"Linux/X11"`, if re-enabled; `embed_pck=true` there).
+   - Keep the standalone `dotnet build -c Release` as a fast fail + cache warmer, but
+     the export's own `ExportRelease` publish is what produces shippable bits.
+2. **release.yml** — on `v*.*.*` tags:
+   - Same matrix build jobs → artifacts.
+   - One `create-release` job downloads all artifacts
+     (`actions/download-artifact@v8`, `merge-multiple: true`) and publishes with
+     `softprops/action-gh-release@v3` (`files: release-assets/**/*`).
+   - Release body documents: self-contained builds (no .NET install needed), macOS
+     Gatekeeper right-click→Open caveat, Windows = extract ZIP then run .exe.
+3. **Packaging**: Windows → ZIP of the whole export dir (exe+pck+assemblies folder).
+   macOS → the preset already produces a ZIP of the .app; upload as-is.
+4. **No signing secrets needed**: macOS uses built-in ad-hoc signing (`codesign=1`),
+   which requires no certificates.
+
+---
+
+## 7. Local verification log (macOS, Godot 4.4.1.stable.mono)
+
+- `dotnet build --configuration Release` → ✅ succeeds.
+- `dotnet test --configuration Release --no-build` → ✅ 81/81 pass.
+- Export templates: mono tpz (1.1 GB) downloaded from godotengine/godot 4.4.1-stable
+  release and installed to
+  `~/Library/Application Support/Godot/export_templates/4.4.1.stable.mono/`.
+- `godot --headless --path KOKTKaraokeParty --import` → ✅ exit 0 (one benign runtime
+  warning: "Timer was not added to the SceneTree" — pre-existing, unrelated to export).
+
+### 7.1 Headless macOS export test — ✅ PASSED (2026-12-23)
+
+```
+godot --headless --path KOKTKaraokeParty \
+  --export-release "macOS" /tmp/.../export-test/KOKTKaraokeParty.zip
+```
+
+- **Exit code 0**; output `KOKTKaraokeParty.zip` = **502 MB** (dual-arch self-contained
+  .NET runtime + `include_debug_symbols=true` accounts for the size).
+- Zip structure verified (`unzip -l`, 3745 files):
+  - `KOKT Karaoke Party.app/Contents/MacOS/KOKT Karaoke Party` — `lipo -info`:
+    **x86_64 + arm64** (true universal binary) ✔
+  - `Contents/Resources/data_KOKTKaraokeParty_macos_x86_64/` and
+    `..._macos_arm64/` — per-arch published C# assemblies + bundled runtime ✔
+  - `Contents/Resources/KOKT Karaoke Party.pck` (~4.6 MB) ✔
+  - `_CodeSignature/CodeResources` present ✔
+- Code signing verified (`codesign -dv`): `Signature=adhoc`,
+  `flags=0x10002(adhoc,runtime)`, `Identifier=com.kokt.party`, `TeamIdentifier=not set`.
+  Ad-hoc signing needs **no certificate** — works on CI runners out of the box.
+- Export log shows the expected two `dotnet publish ... -c ExportRelease` invocations
+  (`osx-x64` + `osx-arm64`), ad-hoc signing steps ("Entitlements Modified",
+  "Code signing bundle"), and the zip step.
+- **One benign error at the very end**: `System.IO.DirectoryNotFoundException` in
+  `_ExportEnd()` deleting `~/.local/share/godot/godot-publish-dotnet/<pid>-ExportRelease-osx-x64`
+  (the temp dir was already consumed). Occurs **after** the zip is written; exit code
+  stays 0 and output is intact. Matches known Godot issue
+  [godotengine/godot#117746](https://github.com/godotengine/godot/issues/117746)
+  (same stack trace, same 4.4.1 path; closed as not-planned — 4.4.1 is EOL).
+  → CI must **tolerate** this (not grep-fail on it) and verify artifacts by their
+  presence instead.
+
+### 7.2 Extra findings from the verification round
+
+1. **Exit code is not trustworthy for export success.** Godot's headless export can
+   log a failing internal `dotnet publish` ("Failed to build project") yet still exit
+   0 (forum-confirmed). → CI export steps must end with an explicit check that the
+   expected output file exists (and optionally that no "Failed to build" line appears).
+2. **`setup-godot`'s `use-dotnet: true`** selects the **mono editor build** of Godot;
+   it does *not* install the .NET SDK. A separate `actions/setup-dotnet` step is still
+   required (the old workflows had this right).
+3. **Old-workflow bug (for the record):** the pre-export `mkdir -p builds/...` ran in
+   PowerShell (default shell on `windows-latest`), where `mkdir -p` is invalid —
+   another latent failure in the old CI.
+4. **Artifact permissions:** `upload-artifact` does not preserve file permissions. For
+   the macOS ZIP this is fine (it's an archive, not the .app itself). Never upload the
+   raw `.app` as a default-zipped artifact and expect it to stay runnable.
+5. **Windows export_path ends in `.exe`** → `--export-release` CLI override must also
+   target a `.exe` path (presets bake that in); Windows output is a *directory*, so the
+   workflow zips the whole directory for upload.
