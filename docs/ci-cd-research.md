@@ -653,3 +653,43 @@ support. Planned contents of that pass:
   `libvlc` strategy (bundled `linux-x64` natives or distro-provided). The
   csproj strip condition already carries a comment marking where `linux-*`
   RIDs slot in.
+
+## 15. First release run: `gh` needs a git checkout (run #2, tag `v0.2612.2301`, 2026-12-23)
+
+First run of the reworked pipeline, triggered by tag `v0.2612.2301` on
+commit `995c598` ("refine pipeline" — the first commit carrying the
+composite-action extraction, draft-only flow, and libvlc strip):
+
+- **Unit tests ✅** (xUnit + GoDotTest green on the release path too).
+  **`create-draft` ❌** → `build`/`verify` skipped.
+- **Failure:** `failed to run git: fatal: not a git repository (or any of
+  the parent directories): .git` — from `gh release create` in the
+  `create-draft` job, which (unlike `test` and `build`) had **no
+  `actions/checkout` step**: the runner's working directory had no `.git`.
+  Job API confirms the step list (Set up job → Create draft release →
+  Complete job). The tag existed but had no release yet (API 404 on
+  `releases/tags/v0.2612.2301`), so the `view` probe failed silently and
+  `create` ran.
+- **Mechanism:** `gh`'s release commands resolve the tag/commitish through
+  git. `GH_TOKEN` + `GITHUB_REPOSITORY` tell gh *which repo*, but it still
+  shells out to git to resolve the *tag* — and dies outside a checkout.
+  Well-established pattern with the identical fix: pytest-dev/pytest#13891
+  ("ci: `gh release create` needs a checkout"), aakshintala/fiber#3056,
+  ezkimo/dto-xml-serializer#16.
+- **Fix:** `actions/checkout@v7` added to both `create-draft` and `verify`.
+  `verify` had the same flaw (`gh release view`/`edit` with no checkout) and
+  would have been the next failure. Repo contents are never used in either
+  job — the checkout exists purely for gh's context.
+- **No stray state:** the release was never created (404), no assets
+  uploaded, zero artifact quota consumed.
+- **Recovery note:** re-running the failed run reuses the workflow file from
+  the *original* commit (`995c598`) — the fix only takes effect once it is
+  committed and pushed, and the tag must then point at the fixed commit.
+  Either bump the tag (`v0.2612.2302`, matching this repo's same-day
+  `.2301 → .2302` convention) or delete and re-push `v0.2612.2301` after
+  re-tagging the fix commit. **Chosen: bump to `v0.2612.2302`.**
+- **Decision: release.yml stays tag-trigger-only** (2026-12-23). A manual
+  `workflow_dispatch` trigger (retry without re-tagging) was considered and
+  declined: the tag-bump convention already handles retries, and a dispatch
+  would build from the dispatched branch while the release points at the
+  tag's commit — a mismatch tag-triggered runs never have.

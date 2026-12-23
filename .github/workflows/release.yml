@@ -5,7 +5,8 @@ name: Release
 #
 # Flow: test -> create a DRAFT release -> platform jobs upload their asset
 # straight onto the draft via gh (no artifact storage: a full asset set,
-# ~670 MB, exceeds the account-wide 500 MB Free-plan quota — research doc §9)
+# ~390 MB after the libvlc strip, eats most of the account-wide 500 MB
+# Free-plan quota — research doc §9)
 # -> verify checks the assets and polishes the release notes. The workflow
 # NEVER un-drafts: publishing is a deliberate manual step (research doc §12).
 #
@@ -52,9 +53,10 @@ jobs:
 
   # Creates the (draft) GitHub Release up front so the platform build jobs can
   # upload their assets directly onto it — no artifact storage involved (a full
-  # set of assets, ~670 MB, exceeds the account-wide 500 MB Free-plan quota;
-  # research doc §9). Drafts are invisible to users; the workflow never
-  # un-drafts — you publish the release manually once it looks right.
+  # set of assets, ~390 MB after the libvlc strip, eats most of the
+  # account-wide 500 MB Free-plan quota; research doc §9). Drafts are invisible
+  # to users; the workflow never un-drafts — you publish the release manually
+  # once it looks right.
   create-draft:
     name: Create draft release
     runs-on: ubuntu-latest
@@ -64,6 +66,13 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
+      # `gh`'s release commands resolve the tag through git — with no .git in
+      # the working directory they die with "failed to run git: fatal: not a
+      # git repository" (release run #2, tag v0.2612.2301). The repo contents
+      # are never used here; the checkout exists purely for gh's context.
+      - name: Checkout
+        uses: actions/checkout@v7
+
       - name: Create draft release (or reset an existing one)
         run: |
           tag="${{ github.ref_name }}"
@@ -134,8 +143,8 @@ jobs:
         run: cp builds/macos/${{ env.EXPORT_NAME }}.zip builds/${{ env.EXPORT_NAME }}-${{ github.ref_name }}-macos-universal.zip
 
       # Upload straight onto the draft release (created by `create-draft`) —
-      # bypasses artifact storage entirely, so the ~470 MB macOS zip costs us
-      # zero quota (research doc §9). --clobber makes workflow re-runs safe.
+      # bypasses artifact storage entirely, so even the ~200 MB macOS zip costs
+      # us zero quota (research doc §9). --clobber makes workflow re-runs safe.
       - name: Upload asset to draft release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -156,6 +165,11 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
+      # Same reason as create-draft: gh needs a git checkout for tag/release
+      # context even though this job only reads/writes release metadata.
+      - name: Checkout
+        uses: actions/checkout@v7
+
       - name: Verify assets and polish release notes
         run: |
           tag="${{ github.ref_name }}"
