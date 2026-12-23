@@ -17,17 +17,21 @@ Automated build/test/release workflows for the KOKT Karaoke Party Godot C# proje
 
 **Jobs**
 
-1. **Unit tests** (`ubuntu-latest`): `dotnet restore` / `build` / `test` (xUnit +
-   coverlet), **plus** the GoDotTest suite run headlessly in Godot
-   (`KOKTKaraokeParty.Tests` is a hybrid project — `dotnet test` only runs the xUnit
-   half). Test results are uploaded as the `test-results` artifact.
-2. **Export** (runs only if tests pass) — a **build check only**: the output proves
+1. **Unit tests** (`ubuntu-latest`): runs the shared
+   [`run-tests` action](../actions/run-tests) — `dotnet restore` / `build` /
+   `test` (xUnit + coverlet), **plus** the GoDotTest suite headlessly in Godot
+   (`KOKTKaraokeParty.Tests` is a hybrid project — `dotnet test` only runs the
+   xUnit half). Test results are uploaded as the `test-results` artifact.
+2. **Export** (runs only if tests pass) — a **build check only**: runs the
+   shared [`godot-export` action](../actions/godot-export); the output proves
    the export pipeline works and is deliberately never uploaded (see Artifacts).
    Matrix:
    - **Windows x64** (`windows-latest`) — headless Godot 4.4.1 export, preset
      `Windows Desktop` → `.exe` + `.pck` + assemblies folder.
    - **macOS universal** (`macos-latest`) — preset `macOS` → zipped `.app` with a
      universal (x86_64 + arm64) binary, ad-hoc signed (no certificate needed).
+     The csproj strips the Windows VLC libraries from macOS exports
+     (~479 → ~203 MB; research doc §13.4).
    - Linux is commented out in the matrix (the preset is named `"Linux"`, not
      `"Linux/X11"`; it uses `embed_pck=true`). Re-enable once a Linux target is tested.
 
@@ -35,9 +39,11 @@ Automated build/test/release workflows for the KOKT Karaoke Party Godot C# proje
 
 - `test-results` — every run (a few MB: coverage + test output).
 - **Nothing else.** Export output is never uploaded: a full build's assets
-  (~670 MB for Windows + macOS) exceed the account-wide artifact storage quota
-  (500 MB on the Free plan), so any upload would fail mid-run and turn CI red
-  (research doc §9). Shippable builds come from the Release workflow.
+  (~390 MB for Windows + macOS after the libvlc strip; ~670 MB before) eat a
+  large share of the account-wide artifact storage quota (500 MB on the Free
+  plan, shared across every run and repo), so uploads would risk failing
+  mid-run and turning CI red (research doc §9, §13). Shippable builds come
+  from the Release workflow.
 
 ### 2. Release (`release.yml`)
 
@@ -50,21 +56,48 @@ git push origin v1.2.3
 
 **What it does**
 
-1. Runs the same unit tests — xUnit **and** GoDotTest (so a tagged build is always
-   fully tested).
-2. Builds both platforms (same export matrix as `build.yml`).
+1. Runs the same shared test action as CI — xUnit **and** GoDotTest (so a tagged
+   build is always fully tested).
+2. Builds both platforms via the same shared `godot-export` action as CI (same
+   matrix) — the release-specific part is only the package/upload tail.
 3. Packages:
    - **Windows**: ZIP of the whole export directory — the `.exe` needs the `.pck` and
      the `data_KOKTKaraokeParty_windows_x86_64` folder next to it (`embed_pck=false`).
    - **macOS**: the ZIP of the `.app` that Godot produces directly.
-4. Publishes a GitHub Release **without using artifact storage** (the asset set
-   exceeds the Free-plan quota — research doc §9):
+4. Assembles a GitHub Release **without using artifact storage** (the asset set
+   exceeds the Free-plan quota — research doc §9) and leaves it as a **draft**:
    - a small job creates a **draft** release once tests pass,
    - each platform job uploads its ZIP straight onto the draft
      (`gh release upload --clobber`),
-   - a final job verifies the asset count and flips the draft to a published
-     release. Tags containing `-` (e.g. `v1.2.3-beta1`) are prereleases. The
-     release body includes install instructions and the macOS Gatekeeper caveat.
+   - a final job verifies the asset count and swaps the placeholder notes for
+     the real install instructions (incl. the macOS Gatekeeper caveat). Tags
+     containing `-` (e.g. `v1.2.3-beta1`) are prereleases.
+5. **You publish it yourself**: Releases → the draft → *Publish release*. The
+   workflow never un-drafts, so nothing ships until you've reviewed it
+   (research doc §12).
+
+## Shared actions (composite)
+
+GitHub's equivalent of Azure DevOps **step templates** (its *pipeline templates*
+are reusable workflows — a whole-job mechanism that doesn't fit here, research
+doc §10.2). Both workflows call the same files, so CI and the release path
+cannot drift apart:
+
+- [`.github/actions/run-tests`](../actions/run-tests) — the full test gate
+  (setup .NET → NuGet cache → restore/build → xUnit → GoDotTest in Godot).
+  Inputs: `collect-coverage` (CI only), `dotnet-version`, `godot-version`.
+- [`.github/actions/godot-export`](../actions/godot-export) — the export
+  pipeline (setup → import → restore/build → export → verify output). Inputs:
+  `identifier`, `preset`, `suffix`, plus version/export-name overrides.
+
+Conventions:
+
+- The caller checks out the repo first (required anyway to resolve local
+  actions); the actions never check out or upload anything themselves.
+- Composite actions don't inherit a workflow's `defaults.run.shell`, so every
+  step pins `shell: bash` explicitly.
+- Tool versions (Godot 4.4.1, .NET 8.0.x) live as input defaults on the actions —
+  bump them there, not in the workflows.
 
 ## Installing a build
 
@@ -94,8 +127,9 @@ git push origin v1.2.3
 - Export output paths must be **absolute** (`$GITHUB_WORKSPACE/builds/...`): Godot
   resolves relative `--export-release` paths against the `--path` project dir, not the
   CWD (research doc §8.1).
-- Bumping the engine means changing `GODOT_VERSION` **and** the `Godot.NET.Sdk` version
-  in `KOKTKaraokeParty/KOKTKaraokeParty.csproj` together (they must match).
+- Bumping the engine means changing the `godot-version` input defaults in both
+  composite actions **and** the `Godot.NET.Sdk` version in
+  `KOKTKaraokeParty/KOKTKaraokeParty.csproj` together (they must match).
 - The macOS export uses built-in ad-hoc signing (`codesign/codesign=1` in
   `export_presets.cfg`) — no Apple Developer secrets are involved. Proper notarization
   would need a Developer ID + notary credentials in repo secrets (out of scope).

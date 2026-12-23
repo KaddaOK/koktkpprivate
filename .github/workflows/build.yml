@@ -7,6 +7,11 @@ name: Build and Test
 # assets (~670 MB) exceed the account-wide artifact storage quota (500 MB on the
 # Free plan), so any upload would fail mid-run (research doc §9). Shippable builds
 # come from release.yml, which uploads assets straight onto a draft GitHub Release.
+#
+# The test and export pipelines live in shared composite actions
+# (.github/actions/run-tests, .github/actions/godot-export) — the SAME files
+# release.yml calls, so CI and the release path cannot drift apart (research
+# doc §10). Tool versions are input defaults on those actions.
 # Full research/design rationale: docs/ci-cd-research.md
 on:
   push:
@@ -23,17 +28,6 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  GODOT_VERSION: 4.4.1
-  EXPORT_NAME: KOKTKaraokeParty
-  DOTNET_VERSION: 8.0.x
-
-defaults:
-  run:
-    # bash (Git Bash on Windows runners) keeps the matrix steps identical across
-    # OSes: `mkdir -p`, `[ -s ... ]`, `find`, `unzip` all exist everywhere.
-    shell: bash
-
 jobs:
   test:
     name: Unit tests
@@ -44,57 +38,12 @@ jobs:
         with:
           lfs: true
 
-      - name: Setup .NET
-        uses: actions/setup-dotnet@v6
+      # xUnit suite (dotnet test, with coverage) + GoDotTest suite headlessly
+      # in Godot — shared action, same one release.yml runs.
+      - name: Run test suites
+        uses: ./.github/actions/run-tests
         with:
-          dotnet-version: ${{ env.DOTNET_VERSION }}
-
-      - name: Cache NuGet packages
-        uses: actions/cache@v6
-        with:
-          path: ~/.nuget/packages
-          key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj', '**/*.sln') }}
-          restore-keys: |
-            ${{ runner.os }}-nuget-
-
-      - name: Restore
-        run: dotnet restore
-
-      - name: Build
-        run: dotnet build --no-restore --configuration Release
-
-      - name: Test (xUnit)
-        run: dotnet test --no-build --configuration Release --verbosity normal --collect:"XPlat Code Coverage"
-
-      # ---- GoDotTest suite --------------------------------------------------
-      # KOKTKaraokeParty.Tests is a hybrid project: `dotnet test` above only
-      # runs the xUnit half; the GoDotTest half needs the Godot runtime. The
-      # sequence below was verified locally against a fresh checkout and
-      # mirrors chickensoft-games/GoDotTest's own CI workflow.
-      - name: Setup Godot
-        uses: chickensoft-games/setup-godot@v2
-        with:
-          version: ${{ env.GODOT_VERSION }}
-          use-dotnet: true
-
-      - name: Build Godot test project
-        # Generates .godot metadata + builds the C# solutions. `|| exit 0`
-        # mirrors the upstream CI: a build-solutions hiccup must not mask the
-        # real compile gate (the dotnet build step below).
-        run: godot --headless --build-solutions --quit || exit 0
-        working-directory: KOKTKaraokeParty.Tests
-
-      - name: Build GoDotTest assemblies
-        # Produces .godot/mono/temp/bin/Debug/KOKTKaraokeParty.Tests.dll,
-        # which is where Godot loads the test assemblies from.
-        run: dotnet build KOKTKaraokeParty.Tests.csproj
-        working-directory: KOKTKaraokeParty.Tests
-
-      - name: Run GoDotTest suite
-        # --quit-on-finish is required both to terminate the run and to
-        # propagate failures as a non-zero exit code.
-        run: godot --headless --run-tests --quit-on-finish
-        working-directory: KOKTKaraokeParty.Tests
+          collect-coverage: 'true'
 
       - name: Upload test results
         uses: actions/upload-artifact@v7
@@ -140,72 +89,14 @@ jobs:
         with:
           lfs: true
 
-      - name: Setup .NET
-        uses: actions/setup-dotnet@v6
-        with:
-          dotnet-version: ${{ env.DOTNET_VERSION }}
-
-      - name: Cache NuGet packages
-        uses: actions/cache@v6
-        with:
-          path: ~/.nuget/packages
-          key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj', '**/*.sln') }}
-          restore-keys: |
-            ${{ runner.os }}-nuget-
-
-      # `use-dotnet` selects the *mono* editor build of Godot (required for C#);
-      # it does not install the .NET SDK — setup-dotnet above does that.
-      - name: Setup Godot
-        uses: chickensoft-games/setup-godot@v2
-        with:
-          version: ${{ env.GODOT_VERSION }}
-          use-dotnet: true
-          include-templates: true
-
-      - name: Verify Godot installation
-        run: godot --version
-
-      - name: Import project (generate .godot metadata)
-        run: godot --headless --path KOKTKaraokeParty --import
-
-      # Fast compile-check before the slower export. Note: the export runs a
-      # fresh `dotnet publish -c ExportRelease` internally (research doc §2), so
-      # this step is a warm-up, not the source of the shippable bits.
-      - name: Restore .NET dependencies
-        run: dotnet restore
-        working-directory: KOKTKaraokeParty
-
-      - name: Build .NET project
-        run: dotnet build --no-restore --configuration Release
-        working-directory: KOKTKaraokeParty
-
-      - name: Create export directory
-        # Absolute path on purpose: Godot resolves relative --export-release
-        # paths against the --path project dir, not the CWD (research doc §8),
-        # so a relative "builds/..." would target KOKTKaraokeParty/builds/...
-        run: mkdir -p "$GITHUB_WORKSPACE/builds/${{ matrix.identifier }}"
-
-      # Known-benign on 4.4.1: Godot's _ExportEnd() can throw a
-      # DirectoryNotFoundException deleting the temp publish dir AFTER the output
-      # is complete (godotengine/godot#117746); exit code stays 0 and the output
-      # is unaffected. The Verify step is the real guard — a failed internal
-      # publish does not always change the exit code (research doc §7.2).
+      # Shared export pipeline (setup → import → build → export → verify),
+      # identical to the one release.yml's build job runs.
       - name: Export project
-        run: godot --headless --path KOKTKaraokeParty --export-release "${{ matrix.preset }}" "$GITHUB_WORKSPACE/builds/${{ matrix.identifier }}/${{ env.EXPORT_NAME }}${{ matrix.suffix }}"
-
-      - name: Verify export output
-        run: |
-          out="$GITHUB_WORKSPACE/builds/${{ matrix.identifier }}/${{ env.EXPORT_NAME }}${{ matrix.suffix }}"
-          if [ ! -s "$out" ]; then
-            echo "::error::Export did not produce a non-empty $out"
-            echo "builds/ contains:"
-            find builds -maxdepth 3 -print | head -n 60
-            exit 1
-          fi
-          ls -lh "$GITHUB_WORKSPACE/builds/${{ matrix.identifier }}/"
-          case "$out" in
-            *.zip) unzip -l "$out" | tail -n 3 ;;
-          esac
+        uses: ./.github/actions/godot-export
+        with:
+          identifier: ${{ matrix.identifier }}
+          preset: ${{ matrix.preset }}
+          suffix: ${{ matrix.suffix }}
 
       # No upload step on purpose (research doc §9): a full build's assets
       # (~670 MB for windows+macos) exceed the account-wide artifact storage

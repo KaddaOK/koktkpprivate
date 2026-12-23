@@ -1,0 +1,87 @@
+name: run-tests
+description: >
+  Runs the full test gate for KOKT Karaoke Party: the xUnit suite via
+  `dotnet test` plus the GoDotTest suite headlessly in Godot. Single source
+  of truth shared by build.yml (CI) and release.yml (tagged releases), so the
+  two paths cannot drift apart. Does NOT check out the repo — the calling job
+  must run actions/checkout first (also required to resolve this local action).
+
+inputs:
+  dotnet-version:
+    description: '.NET SDK version handed to actions/setup-dotnet'
+    default: '8.0.x'
+  godot-version:
+    description: 'Godot (mono) version handed to chickensoft-games/setup-godot'
+    default: '4.4.1'
+  collect-coverage:
+    description: "Add XPlat Code Coverage collection to `dotnet test` — pass 'true' (CI does; release runs skip it)"
+    default: 'false'
+
+runs:
+  using: composite
+  steps:
+    - name: Setup .NET
+      uses: actions/setup-dotnet@v6
+      with:
+        dotnet-version: ${{ inputs.dotnet-version }}
+
+    - name: Cache NuGet packages
+      uses: actions/cache@v6
+      with:
+        path: ~/.nuget/packages
+        key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj', '**/*.sln') }}
+        restore-keys: |
+          ${{ runner.os }}-nuget-
+
+    # Composite actions do NOT inherit a workflow's defaults.run.shell, so
+    # every run step pins its shell explicitly. bash = Git Bash on Windows
+    # runners, native bash on Linux/macOS — identical commands everywhere.
+    - name: Restore
+      shell: bash
+      run: dotnet restore
+
+    - name: Build
+      shell: bash
+      run: dotnet build --no-restore --configuration Release
+
+    # KOKTKaraokeParty.Tests is a hybrid project: `dotnet test` only runs the
+    # xUnit half; coverage collection is optional via the input.
+    - name: Test (xUnit)
+      shell: bash
+      run: |
+        args=(--no-build --configuration Release --verbosity normal)
+        if [ "${{ inputs.collect-coverage }}" = "true" ]; then
+          args+=(--collect:"XPlat Code Coverage")
+        fi
+        dotnet test "${args[@]}"
+
+    # ---- GoDotTest suite --------------------------------------------------
+    # The sequence below was verified locally against a fresh checkout and
+    # mirrors chickensoft-games/GoDotTest's own CI workflow.
+    - name: Setup Godot
+      uses: chickensoft-games/setup-godot@v2
+      with:
+        version: ${{ inputs.godot-version }}
+        use-dotnet: true
+
+    - name: Build Godot test project
+      shell: bash
+      # Generates .godot metadata + builds the C# solutions. `|| exit 0`
+      # mirrors the upstream CI: a build-solutions hiccup must not mask the
+      # real compile gate (the dotnet build step below).
+      run: godot --headless --build-solutions --quit || exit 0
+      working-directory: KOKTKaraokeParty.Tests
+
+    - name: Build GoDotTest assemblies
+      shell: bash
+      # Produces .godot/mono/temp/bin/Debug/KOKTKaraokeParty.Tests.dll,
+      # which is where Godot loads the test assemblies from.
+      run: dotnet build KOKTKaraokeParty.Tests.csproj
+      working-directory: KOKTKaraokeParty.Tests
+
+    - name: Run GoDotTest suite
+      shell: bash
+      # --quit-on-finish is required both to terminate the run and to
+      # propagate failures as a non-zero exit code.
+      run: godot --headless --run-tests --quit-on-finish
+      working-directory: KOKTKaraokeParty.Tests

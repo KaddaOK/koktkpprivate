@@ -1,0 +1,108 @@
+name: godot-export
+description: >
+  Exports the KOKT Karaoke Party Godot C# project headlessly for one platform
+  and verifies the output. Single source of truth shared by build.yml (build
+  check — output discarded) and release.yml (output packaged and uploaded to
+  a draft release), so the two paths cannot drift apart. Does NOT check out
+  the repo — the calling job must run actions/checkout first (also required to
+  resolve this local action). Writes to $GITHUB_WORKSPACE/builds/<identifier>/.
+
+inputs:
+  identifier:
+    description: 'Matrix identifier; names the output subdirectory (e.g. windows, macos)'
+    required: true
+  preset:
+    description: 'Godot export preset name (e.g. "Windows Desktop", macOS)'
+    required: true
+  suffix:
+    description: 'Export output suffix: .exe for directory-style exports, .zip for a zipped .app'
+    required: true
+  export-name:
+    description: 'Base name of the export output file'
+    default: 'KOKTKaraokeParty'
+  dotnet-version:
+    description: '.NET SDK version handed to actions/setup-dotnet'
+    default: '8.0.x'
+  godot-version:
+    description: 'Godot (mono) version handed to chickensoft-games/setup-godot'
+    default: '4.4.1'
+
+runs:
+  using: composite
+  steps:
+    - name: Setup .NET
+      uses: actions/setup-dotnet@v6
+      with:
+        dotnet-version: ${{ inputs.dotnet-version }}
+
+    - name: Cache NuGet packages
+      uses: actions/cache@v6
+      with:
+        path: ~/.nuget/packages
+        key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj', '**/*.sln') }}
+        restore-keys: |
+          ${{ runner.os }}-nuget-
+
+    # `use-dotnet` selects the *mono* editor build of Godot (required for C#);
+    # it does not install the .NET SDK — setup-dotnet above does that.
+    - name: Setup Godot
+      uses: chickensoft-games/setup-godot@v2
+      with:
+        version: ${{ inputs.godot-version }}
+        use-dotnet: true
+        include-templates: true
+
+    # Composite actions do NOT inherit a workflow's defaults.run.shell, so
+    # every run step pins its shell explicitly. bash = Git Bash on Windows
+    # runners, native bash on Linux/macOS — identical commands everywhere.
+    - name: Verify Godot installation
+      shell: bash
+      run: godot --version
+
+    - name: Import project (generate .godot metadata)
+      shell: bash
+      run: godot --headless --path KOKTKaraokeParty --import
+
+    # Fast compile-check before the slower export. Note: the export runs a
+    # fresh `dotnet publish -c ExportRelease` internally (research doc §2), so
+    # this step is a warm-up, not the source of the shippable bits.
+    - name: Restore .NET dependencies
+      shell: bash
+      run: dotnet restore
+      working-directory: KOKTKaraokeParty
+
+    - name: Build .NET project
+      shell: bash
+      run: dotnet build --no-restore --configuration Release
+      working-directory: KOKTKaraokeParty
+
+    - name: Create export directory
+      shell: bash
+      # Absolute path on purpose: Godot resolves relative --export-release
+      # paths against the --path project dir, not the CWD (research doc §8),
+      # so a relative "builds/..." would target KOKTKaraokeParty/builds/...
+      run: mkdir -p "$GITHUB_WORKSPACE/builds/${{ inputs.identifier }}"
+
+    # Known-benign on 4.4.1: Godot's _ExportEnd() can throw a
+    # DirectoryNotFoundException deleting the temp publish dir AFTER the output
+    # is complete (godotengine/godot#117746); exit code stays 0 and the output
+    # is unaffected. The Verify step is the real guard — a failed internal
+    # publish does not always change the exit code (research doc §7.2).
+    - name: Export project
+      shell: bash
+      run: godot --headless --path KOKTKaraokeParty --export-release "${{ inputs.preset }}" "$GITHUB_WORKSPACE/builds/${{ inputs.identifier }}/${{ inputs.export-name }}${{ inputs.suffix }}"
+
+    - name: Verify export output
+      shell: bash
+      run: |
+        out="$GITHUB_WORKSPACE/builds/${{ inputs.identifier }}/${{ inputs.export-name }}${{ inputs.suffix }}"
+        if [ ! -s "$out" ]; then
+          echo "::error::Export did not produce a non-empty $out"
+          echo "builds/ contains:"
+          find builds -maxdepth 3 -print | head -n 60
+          exit 1
+        fi
+        ls -lh "$GITHUB_WORKSPACE/builds/${{ inputs.identifier }}/"
+        case "$out" in
+          *.zip) unzip -l "$out" | tail -n 3 ;;
+        esac

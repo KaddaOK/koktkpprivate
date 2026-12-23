@@ -406,3 +406,250 @@ Windows one ~189 MB — doesn't that cause us a problem?"* Both points confirmed
   anything misbehaves, the failure mode is visible in the `create-draft` /
   `Upload asset` / `publish` step logs — and a stray draft can simply be deleted
   on the Releases page (it costs no quota).
+
+---
+
+## 10. Shared steps as composite actions (2026-12-23)
+
+User question (Azure DevOps background): GitHub Actions has child YAML
+templates; the export/test logic was duplicated between build.yml and
+release.yml, so something could pass the build YAML but fail in the release
+YAML purely because the two files drifted apart.
+
+### 10.1 The mechanisms
+
+- **Reusable workflows** (`on: workflow_call`, invoked with `uses:`) ≈ Azure
+  *pipeline templates* — granularity is a whole **job**.
+- **Composite (local) actions** (`.github/actions/<name>/action.yml`, invoked
+  with `uses: ./.github/actions/<name>`) ≈ Azure *step templates* —
+  granularity is **steps inside the caller's job**.
+- There is no cross-file YAML include: anchors don't work across files; each
+  workflow is parsed standalone.
+
+### 10.2 Why composite actions won here
+
+A job using `uses:` **cannot also have `steps:`**. If export were a reusable
+workflow, release.yml couldn't package + `gh release upload` after the shared
+export in the same job. The alternatives were:
+
+1. move the release tail into the shared workflow — release logic leaking into
+   CI, plus explicit `secrets:` passing (reusable workflows receive nothing
+   implicitly), or
+2. hand the ~470 MB zip back via an artifact between jobs — reintroducing the
+   §9 quota problem this doc just eliminated.
+
+A composite action runs inline in the caller's job, on the same runner and
+filesystem, so the release-specific tail (package → upload) simply stays as
+steps after the action call, and CI's export job calls the same action and
+stops.
+
+### 10.3 What was extracted
+
+- `.github/actions/run-tests` — the test-job steps (setup .NET → NuGet cache →
+  restore/build → xUnit → GoDotTest in Godot). The coverage-collection flag
+  became a boolean input (`collect-coverage`): CI passes `'true'`, release
+  omits it. The `test-results` upload stays in build.yml (the caller).
+- `.github/actions/godot-export` — the export steps (setup → import →
+  restore/build → export → verify). Matrix values are passed as inputs
+  (`identifier`, `preset`, `suffix`); packaging/upload stay in release.yml.
+
+Drift found and resolved during extraction (evidence the concern was real):
+build.yml's *Verify export output* step listed zip contents (`unzip -l`);
+release.yml's didn't. Both now run the one implementation, listing included.
+
+### 10.4 Constraints worth remembering
+
+- Local actions need the repo on disk first — every caller job checks out
+  before invoking them (both already did).
+- Composite actions do **not** inherit a workflow's `defaults.run.shell`; every
+  `run:` step pins `shell: bash` explicitly.
+- Composite steps *can* read the caller's `env:` context, but that couples the
+  action to whatever the caller happens to define; versions instead became
+  action inputs with defaults (`4.4.1` / `8.0.x`) — self-contained and the
+  single source of truth. The workflow `env:` blocks shrank accordingly
+  (release.yml keeps `EXPORT_NAME` for its packaging/publish tail).
+- `actionlint` resolves local `uses:` paths and validates the action schema, so
+  the pre-push gate still covers everything.
+
+---
+
+## 11. First CI run of the reworked pipeline (run #12, `c91a335`, 2026-12-23)
+
+First full CI run after the quota rework (predates the composite-action
+extraction, which was still uncommitted at the time):
+
+| Job | Conclusion | Notes |
+|---|---|---|
+| Unit tests | ✅ success | xUnit **and** GoDotTest both green on CI (first time); `test-results` artifact uploaded. |
+| Export Windows x64 | ✅ success | The absolute-path fix (§8) works on CI; `Upload build artifact` correctly **skipped** on a non-main branch — the quota guard behaves as designed. |
+| Export macOS (universal) | ❌ cancelled | Job **never started**: no steps ran, no runner assigned; it sat in the macOS runner queue for ~15 minutes and was then cancelled. Not a code failure — the macOS export pipeline is proven locally (§8: exit 0, 479 MB zip). |
+
+**Resolved — not manual, and not repo-specific.** The user confirmed nobody
+cancelled it; the signature matches a known GitHub-wide issue with hosted
+macOS (arm64) runners: jobs sit in the queue for ~15 minutes, then are
+auto-cancelled with zero steps executed, annotated *"The job was not acquired
+by Runner of type hosted even after multiple attempts"* / *"Due to capacity
+constraints…"*. Tracked in
+[actions/runner#4833](https://github.com/actions/runner/issues/4833) with
+community reports (discussions #211885, #212069, #214701); ongoing since early
+Nov 2026. Nothing in the workflow can fix it — the remedy is to re-run the job
+or push again and hope for runner capacity. The next run will also be the
+first to exercise the composite actions (§10).
+
+## 12. Release stays a draft — manual publish (2026-12-23)
+
+The workflow used to flip the draft to a published release automatically
+(`gh release edit "$tag" --draft=false`). Changed per user request: the
+workflow now **never un-drafts**. Flow after the change:
+
+```
+test → create-draft → build (×2, upload straight onto the draft) → verify
+```
+
+The final job (renamed `publish` → `verify`) still:
+
+- checks exactly 2 assets landed on the draft (fails the workflow if one is
+  missing, so an incomplete release is never silently left for publishing),
+- replaces the placeholder notes with the real install instructions
+  (`gh release edit --notes-file`, **no** `--draft` flag — draft state is
+  preserved).
+
+Publishing is then a deliberate manual step: Releases → the draft → *Publish
+release*. Rationale: a tag push is a build trigger, not a release decision —
+keeping the last step human means a green workflow **and** reviewed assets are
+both required before anything is public. Re-runs stay safe: `create-draft`
+resets an existing release back to draft, uploads use `--clobber`, and the
+concurrency group (`release-${{ github.ref }}`, `cancel-in-progress: false`)
+prevents two runs racing on the same tag.
+
+## 13. Release asset size: universal-binary mechanics & the libvlc bloat (2026-12-23)
+
+User question: would per-architecture macOS builds shrink the consumer
+download? Measured from the local 479 MB export (`builds/macos/KOKTKaraokeParty.zip`,
+unzipped and inspected):
+
+### 13.1 The macOS `.app` is 1.1 GB — and ~602 MB of it is Windows VLC
+
+`Contents/Resources` is 979 MB, split into **two complete per-arch data
+folders** (that's what a universal export ships):
+
+| Piece | Size |
+|---|---|
+| `data_KOKTKaraokeParty_macos_x86_64` | 490 MB |
+| `data_KOKTKaraokeParty_macos_arm64` | 483 MB |
+| `KOKTKaraokeParty.pck` + icon | ~6 MB |
+| `Contents/MacOS` (fat Godot template binary) | 173 MB |
+
+Each data folder contains a `libvlc` dir:
+
+- arm64 folder: 380 MB = win-x64 107 + win-x86 104 + win-arm64 90 + **osx-arm64 78**
+- x86_64 folder: 392 MB = win-x64 107 + win-x86 104 + win-arm64 90 + **osx-x64 90**
+
+So **~602 MB of the 1.1 GB app is Windows VLC libraries** — pure dead weight on
+macOS. Root cause: `KOKTKaraokeParty.csproj` references both
+`VideoLAN.LibVLC.Windows` (3.0.24) and `VideoLAN.LibVLC.Mac` (3.1.3.2). The
+Windows package's `.targets` copies **all three** Windows arch trees as
+`Content` whenever `Platform` is x64/AnyCPU/ARM64 — i.e. on *every* publish
+regardless of target OS — but offers opt-out properties
+`VlcWindowsX64Enabled` / `VlcWindowsX86Enabled` / `VlcWindowsArm64Enabled`
+(defaulting to `true` only when unset, verified in the package's build
+targets). The Mac package's `.targets` is RID-aware (copies its `osx-*` tree
+only when `RuntimeIdentifier` matches, or when portable), which is why each
+data folder only got its own `osx-*` tree.
+
+### 13.2 Universal-export mechanics (why one arm64 runner builds for both chips)
+
+- `macos-latest` runners are arm64 (Apple Silicon), but the export compiles no
+  engine code on the runner: Godot copies the official **universal** export
+  template — a fat binary (`lipo -info` on the local export's main executable
+  confirms `x86_64 arm64`) — and injects the data.
+- Godot's C# export (`ExportPlugin.cs`) runs `dotnet publish` **once per
+  architecture** (`publishConfig.Archs`: universal → x86_64 + arm64), so both
+  IL slices are produced on the silicon runner from arch-agnostic IL plus
+  per-RID NuGet runtime packs. An arm64 runner produces a universal build fine.
+- Single-arch preset values (`x86_64` / `arm64`) are documented for 4.4, but
+  4.4.1's exporter never thins the universal template — a single-arch export
+  fails with *"Requested template binary godot_macos_release.x86_64 not
+  found"* (godotengine/godot#121170). The architecture selector (PR
+  godotengine/godot#119708, merged 2026-10-09) landed **after** 4.4.1, so
+  per-arch macOS builds would need a Godot bump or a post-export
+  `lipo -thin` + re-sign hack.
+
+### 13.3 Size projections (zip ≈ 0.41 × app, from the current 479/1156 ratio)
+
+| Option | macOS zip | Notes |
+|---|---|---|
+| Today (universal, as-is) | ~479 MB | both data folders + 602 MB Windows VLC |
+| **Strip Windows libvlc** (universal kept) | ~230 MB | removes 602 MB uncompressed; works on 4.4.1 today |
+| Per-arch only | ~240 MB **each** (2 zips) | needs Godot > 4.4.1; asset count 2 → 3 |
+| Strip + per-arch | ~110–130 MB **each** | smallest downloads; both changes |
+
+Key insight: per-arch *alone* barely helps — the dominant cost is the Windows
+VLC trees either way, and two per-arch zips total ≈ today's one universal zip
+(individual downloads shrink, but release storage doesn't). **Stripping is the
+cheap, high-impact win**; per-arch is optional polish on top.
+
+Strip implementation options (decision in §13.4):
+
+1. **csproj MSBuild properties** — set `VlcWindows*Enabled=false` conditioned
+   on `$(RuntimeIdentifier.StartsWith('osx'))` so macOS exports (and nothing
+   else) skip the Windows trees. Cleanest; affects local builds too; needs a
+   verification export.
+2. **Post-export cleanup in the `godot-export` composite action** — `rm -rf`
+   the `libvlc/win-*` dirs before zipping. CI-only, zero csproj risk, but runs
+   after Godot's ad-hoc signing, so the bundle seal breaks (may need a
+   `codesign --force --sign -` re-sign — adds CI fragility).
+
+Windows export (~189 MB zip) not yet inspected locally; by the same `.targets`
+logic it likely carries all three `win-*` VLC trees (~301 MB uncompressed) —
+worth confirming against a real artifact before proposing a Windows-side strip.
+
+### 13.4 Decision & verification: csproj strip (2026-12-23)
+
+**Decision: option 1 (csproj MSBuild properties), universal build kept** — the
+near-term fix only; the bigger packaging pass is explicitly queued (§14).
+
+Implementation in `KOKTKaraokeParty.csproj`: a property group keyed on the
+exact RIDs Godot's exporter publishes with (`osx-x64` / `osx-arm64`) sets
+`VlcWindowsX64Enabled` / `VlcWindowsX86Enabled` / `VlcWindowsArm64Enabled`
+to `false`, so the Windows VLC package's `.targets` skip copying the three
+`win-*` trees. Windows exports and plain builds don't match the condition
+and are untouched.
+
+Local verification (2026-12-23), full headless macOS export:
+
+| Check | Before | After |
+|---|---|---|
+| macOS zip | 479 MB | **203 MB** (better than the ~230 MB projection) |
+| `.app` size | 1.1 GB | 550 MB |
+| `win-*` trees in app | 6 (3 × 2 data folders) | **0** |
+| Per-arch data folders | own `osx-*` + 3 × `win-*` | own `osx-*` only (78/90 MB) |
+| Main executable | fat (x86_64 + arm64) | fat — unchanged |
+| `codesign --verify --deep` | valid | **valid** (export pipeline signs after packing) |
+| Plain (no-RID) build | 5 VLC trees, 470 MB | 5 VLC trees, 470 MB — unchanged |
+
+Note: `Godot.NET.Sdk` redirects MSBuild output to
+`KOKTKaraokeParty/.godot/mono/temp/bin/` (not `bin/`), which is where VLC
+copy targets land for plain builds.
+
+## 14. Future work: the "real" packaging pass (2026-12-23, user-directed)
+
+Explicitly **not** the current goal — queued until this version is published
+and verified on Windows + macOS, and a Linux environment is stood up for Linux
+support. Planned contents of that pass:
+
+- **Upgrade to .NET 10 and Godot 4.8.** 4.4.1's single-arch export limitation
+  (§13.2, godot#121170) is fixed upstream (PR #119708), so a 4.8-era editor
+  supports per-architecture export presets natively.
+- **Windows: x64-only target + strip the non-x64 VLC trees.** The Windows zip
+  (~189 MB) likely carries the same three `win-*` trees; the same
+  `VlcWindows*Enabled=false` mechanism applies, gated on the Windows RID.
+- **macOS: per-architecture builds** (arm64 + x86_64 zips, ~110–130 MB each
+  after the strip), replacing the universal export. Requires bumping the
+  asset-count gate in `release.yml`'s `verify` job (2 → 3) and the
+  release-notes table.
+- **Linux support:** export preset already exists (commented out in both
+  matrices). The VLC Windows/Mac packages won't cover Linux — needs a Linux
+  `libvlc` strategy (bundled `linux-x64` natives or distro-provided). The
+  csproj strip condition already carries a comment marking where `linux-*`
+  RIDs slot in.
