@@ -12,3 +12,6 @@ obj/
 
 # coverage artifacts
 coverageresulttemp/
+
+# CI export output
+builds/

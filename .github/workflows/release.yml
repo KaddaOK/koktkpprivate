@@ -1,166 +1,215 @@
 name: Release
 
+# Cut a release with:  git tag v1.2.3 && git push origin v1.2.3
+# Tags containing "-" (e.g. v1.2.3-beta1) are published as prereleases.
 on:
   push:
     tags:
-      - 'v*.*.*'
+      - "v*.*.*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   GODOT_VERSION: 4.4.1
   EXPORT_NAME: KOKTKaraokeParty
   DOTNET_VERSION: 8.0.x
 
-jobs:
-  build-and-release:
-    runs-on: ${{ matrix.runner }}
-    name: Build and Release ${{ matrix.name }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - identifier: windows-desktop
-            name: Windows Desktop
-            runner: windows-latest
-            export-preset: "Windows Desktop"
-            archive-format: zip
-          # TODO: Enable these builds once deployment targets are tested
-          # - identifier: linux-x11
-          #   name: Linux/X11
-          #   runner: ubuntu-latest
-          #   export-preset: "Linux/X11"
-          #   archive-format: tar.gz
-          # - identifier: macos
-          #   name: macOS
-          #   runner: macos-latest
-          #   export-preset: "macOS"
-          #   archive-format: zip
+defaults:
+  run:
+    # bash (Git Bash on Windows runners) keeps the matrix steps identical across OSes.
+    shell: bash
 
+jobs:
+  test:
+    name: Unit tests
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           lfs: true
 
       - name: Setup .NET
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@v6
         with:
           dotnet-version: ${{ env.DOTNET_VERSION }}
 
-      - name: Cache .NET packages
-        uses: actions/cache@v4
+      - name: Cache NuGet packages
+        uses: actions/cache@v6
         with:
           path: ~/.nuget/packages
-          key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj') }}
+          key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj', '**/*.sln') }}
           restore-keys: |
             ${{ runner.os }}-nuget-
 
+      - name: Restore
+        run: dotnet restore
+
+      - name: Build
+        run: dotnet build --no-restore --configuration Release
+
+      - name: Test
+        run: dotnet test --no-build --configuration Release --verbosity normal
+
+  build:
+    name: Build ${{ matrix.name }}
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - identifier: windows
+            name: Windows x64
+            runner: windows-latest
+            preset: Windows Desktop
+            suffix: .exe
+            asset-suffix: windows-x64
+          - identifier: macos
+            name: macOS (universal)
+            runner: macos-latest
+            preset: macOS
+            suffix: .zip
+            asset-suffix: macos-universal
+          # Linux preset is named "Linux" (not "Linux/X11"); re-enable once tested.
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          lfs: true
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v6
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj', '**/*.sln') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
+
+      # `use-dotnet` selects the *mono* editor build of Godot (required for C#);
+      # the .NET SDK comes from setup-dotnet above.
       - name: Setup Godot
         uses: chickensoft-games/setup-godot@v2
         with:
           version: ${{ env.GODOT_VERSION }}
+          use-dotnet: true
           include-templates: true
 
-      - name: Import project
-        run: godot --headless --import
-        working-directory: ./KOKTKaraokeParty
+      - name: Verify Godot installation
+        run: godot --version
+
+      - name: Import project (generate .godot metadata)
+        run: godot --headless --path KOKTKaraokeParty --import
 
       - name: Restore .NET dependencies
         run: dotnet restore
-        working-directory: ./KOKTKaraokeParty
+        working-directory: KOKTKaraokeParty
 
       - name: Build .NET project
-        run: dotnet build --configuration Release --no-restore
-        working-directory: ./KOKTKaraokeParty
+        run: dotnet build --no-restore --configuration Release
+        working-directory: KOKTKaraokeParty
 
-      - name: Create builds directory
+      - name: Create export directory
         run: mkdir -p builds/${{ matrix.identifier }}
 
+      # Known-benign on 4.4.1: _ExportEnd() may throw DirectoryNotFoundException
+      # AFTER a successful export (godotengine/godot#117746); exit code stays 0.
+      # The Verify step is the real guard — see docs/ci-cd-research.md §7.2.
       - name: Export project
-        run: godot --headless --export-release "${{ matrix.export-preset }}" builds/${{ matrix.identifier }}/${{ env.EXPORT_NAME }}${{ matrix.identifier == 'windows-desktop' && '.exe' || '' }}
-        working-directory: ./KOKTKaraokeParty
+        run: godot --headless --path KOKTKaraokeParty --export-release "${{ matrix.preset }}" "builds/${{ matrix.identifier }}/${{ env.EXPORT_NAME }}${{ matrix.suffix }}"
 
-      - name: Create archive (Windows)
-        if: matrix.archive-format == 'zip'
+      - name: Verify export output
         run: |
-          cd builds
-          powershell Compress-Archive -Path ${{ matrix.identifier }} -DestinationPath ${{ env.EXPORT_NAME }}-${{ github.ref_name }}-${{ matrix.identifier }}.zip
+          out="builds/${{ matrix.identifier }}/${{ env.EXPORT_NAME }}${{ matrix.suffix }}"
+          if [ ! -s "$out" ]; then
+            echo "::error::Export did not produce a non-empty $out"
+            echo "builds/ contains:"
+            find builds -maxdepth 3 -print | head -n 60
+            exit 1
+          fi
+          ls -lh builds/${{ matrix.identifier }}/
 
-      - name: Create archive (Unix)
-        if: matrix.archive-format == 'tar.gz'
-        run: |
-          cd builds
-          tar -czf ${{ env.EXPORT_NAME }}-${{ github.ref_name }}-${{ matrix.identifier }}.tar.gz ${{ matrix.identifier }}
+      # Windows: ZIP the whole export dir — the .exe needs the .pck and the
+      # data_KOKTKaraokeParty_windows_x86_64 folder next to it (embed_pck=false).
+      - name: Package release asset (Windows)
+        if: matrix.identifier == 'windows'
+        shell: pwsh
+        run: Compress-Archive -Path builds/windows/* -DestinationPath builds/${{ env.EXPORT_NAME }}-${{ github.ref_name }}-windows-x64.zip
 
-      - name: Upload release asset (zip)
-        if: matrix.archive-format == 'zip'
-        uses: actions/upload-artifact@v4
+      # macOS: Godot already produced a ZIP of the (universal, ad-hoc signed) .app.
+      - name: Package release asset (macOS)
+        if: matrix.identifier == 'macos'
+        run: cp builds/macos/${{ env.EXPORT_NAME }}.zip builds/${{ env.EXPORT_NAME }}-${{ github.ref_name }}-macos-universal.zip
+
+      - name: Upload release asset
+        uses: actions/upload-artifact@v7
         with:
-          name: ${{ env.EXPORT_NAME }}-${{ github.ref_name }}-${{ matrix.identifier }}
-          path: builds/${{ env.EXPORT_NAME }}-${{ github.ref_name }}-${{ matrix.identifier }}.zip
-
-      - name: Upload release asset (tar.gz)
-        if: matrix.archive-format == 'tar.gz'
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ env.EXPORT_NAME }}-${{ github.ref_name }}-${{ matrix.identifier }}
-          path: builds/${{ env.EXPORT_NAME }}-${{ github.ref_name }}-${{ matrix.identifier }}.tar.gz
-
-  # TODO: Add web build when needed
-  # web-build:
-  #   runs-on: ubuntu-latest
-  #   name: Build Web for Release
+          name: asset-${{ matrix.identifier }}
+          path: builds/${{ env.EXPORT_NAME }}-${{ github.ref_name }}-${{ matrix.asset-suffix }}.zip
+          archive: false
+          retention-days: 7
+          if-no-files-found: error
 
   create-release:
-    runs-on: ubuntu-latest
     name: Create GitHub Release
-    needs: [build-and-release]  # Only depends on Windows build now
+    runs-on: ubuntu-latest
+    needs: build
+    permissions:
+      contents: write
     steps:
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-assets
+          merge-multiple: true
 
-      - name: Display structure of downloaded files
-        run: ls -la release-assets/
+      - name: Verify assets
+        run: |
+          ls -lh release-assets/
+          count=$(find release-assets -maxdepth 1 -name '*.zip' | wc -l)
+          if [ "$count" -ne 2 ]; then
+            echo "::error::Expected 2 release assets, found $count"
+            exit 1
+          fi
 
-      - name: Create Release
-        id: create_release
-        uses: actions/create-release@v1
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ github.ref_name }}
-          release_name: Release ${{ github.ref_name }}
-          draft: false
-          prerelease: false
+          name: KOKT Karaoke Party ${{ github.ref_name }}
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          fail_on_unmatched_files: true
+          files: |
+            release-assets/${{ env.EXPORT_NAME }}-${{ github.ref_name }}-windows-x64.zip
+            release-assets/${{ env.EXPORT_NAME }}-${{ github.ref_name }}-macos-universal.zip
           body: |
-            ## Release ${{ github.ref_name }}
-            
-            Automated release for ${{ env.EXPORT_NAME }} version ${{ github.ref_name }}.
-            
-            ### Downloads
-            - **Windows Desktop**: Download the ZIP file for Windows
-            
-            ### Installation
-            1. Download the Windows ZIP file
-            2. Extract the archive
-            3. Run the executable
-            
-            ### System Requirements
-            - .NET 8.0 Runtime
-            - Windows 10/11
+            ## KOKT Karaoke Party ${{ github.ref_name }}
 
-      - name: Upload Release Assets
-        run: |
-          for dir in release-assets/*/; do
-            for file in "$dir"*; do
-              if [[ -f "$file" ]]; then
-                echo "Uploading: $file"
-                curl -X POST \
-                  -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
-                  -H "Content-Type: application/octet-stream" \
-                  --data-binary @"$file" \
-                  "https://uploads.github.com/repos/${{ github.repository }}/releases/${{ steps.create_release.outputs.id }}/assets?name=$(basename "$file")"
-              fi
-            done
-          done
+            ### Downloads
+
+            | Platform | File |
+            |---|---|
+            | Windows 10/11 (x64) | `${{ env.EXPORT_NAME }}-${{ github.ref_name }}-windows-x64.zip` |
+            | macOS — Intel & Apple Silicon | `${{ env.EXPORT_NAME }}-${{ github.ref_name }}-macos-universal.zip` |
+
+            **No .NET installation required** — the builds are self-contained; the .NET runtime is bundled.
+
+            ### Windows
+            1. Extract the ZIP **completely** — the `.exe` needs the `.pck` file and the
+               `data_KOKTKaraokeParty_windows_x86_64` folder next to it.
+            2. Run `KOKTKaraokeParty.exe`.
+
+            ### macOS — first launch (Gatekeeper)
+            The app is **ad-hoc signed but not notarized**, so Gatekeeper blocks the
+            first launch. Either:
+            - right-click (or Control-click) `KOKT Karaoke Party.app` → **Open** → **Open** again, or
+            - run: `xattr -dr com.apple.quarantine "KOKT Karaoke Party.app"`

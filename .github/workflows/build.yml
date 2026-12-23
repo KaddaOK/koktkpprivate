@@ -1,131 +1,188 @@
 name: Build and Test
 
+# CI for every branch (so feature branches like `mac_os` can be validated without
+# touching main/develop), plus PRs into main/develop and manual runs.
+# Full research/design rationale: docs/ci-cd-research.md
 on:
   push:
-    branches: [ main, develop ]
+    branches: ["**"]
   pull_request:
-    branches: [ main, develop ]
+    branches: [main, develop]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new push to the same branch cancels any in-progress run of this workflow.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   GODOT_VERSION: 4.4.1
   EXPORT_NAME: KOKTKaraokeParty
   DOTNET_VERSION: 8.0.x
 
+defaults:
+  run:
+    # bash (Git Bash on Windows runners) keeps the matrix steps identical across
+    # OSes: `mkdir -p`, `[ -s ... ]`, `find`, `unzip` all exist everywhere.
+    shell: bash
+
 jobs:
   test:
+    name: Unit tests
     runs-on: ubuntu-latest
-    name: Run Tests
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           lfs: true
 
       - name: Setup .NET
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@v6
         with:
           dotnet-version: ${{ env.DOTNET_VERSION }}
 
-      - name: Cache .NET packages
-        uses: actions/cache@v4
+      - name: Cache NuGet packages
+        uses: actions/cache@v6
         with:
           path: ~/.nuget/packages
-          key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj') }}
+          key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj', '**/*.sln') }}
           restore-keys: |
             ${{ runner.os }}-nuget-
 
-      - name: Restore dependencies
+      - name: Restore
         run: dotnet restore
 
-      - name: Build solution
+      - name: Build
         run: dotnet build --no-restore --configuration Release
 
-      - name: Run tests
+      - name: Test
         run: dotnet test --no-build --configuration Release --verbosity normal --collect:"XPlat Code Coverage"
 
       - name: Upload test results
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         if: always()
         with:
           name: test-results
-          path: |
-            **/TestResults/**/*.xml
-            **/TestResults/**/*.trx
+          path: "**/TestResults/**"
+          retention-days: 7
+          if-no-files-found: warn
 
-  build:
-    runs-on: ${{ matrix.runner }}
-    name: Build ${{ matrix.name }}
+  export:
+    name: Export ${{ matrix.name }}
     needs: test
     strategy:
       fail-fast: false
       matrix:
         include:
-          - identifier: windows-desktop
-            name: Windows Desktop
+          - identifier: windows
+            name: Windows x64
             runner: windows-latest
-            export-preset: "Windows Desktop"
-          # TODO: Enable these builds once deployment targets are tested
-          # - identifier: linux-x11
-          #   name: Linux/X11
+            preset: Windows Desktop
+            # Windows export output is an .exe path; the .pck and the assemblies
+            # folder land next to it (embed_pck=false) — all three ship together.
+            suffix: .exe
+            artifact-path: builds/windows
+            upload-archive: true
+          - identifier: macos
+            name: macOS (universal)
+            runner: macos-latest
+            preset: macOS
+            # A .zip output path makes Godot emit a zipped .app (universal binary,
+            # ad-hoc signed — no certificate needed).
+            suffix: .zip
+            artifact-path: builds/macos/KOKTKaraokeParty.zip
+            upload-archive: false
+          # The Linux preset is named "Linux" (not "Linux/X11") and uses
+          # embed_pck=true (single binary, no suffix). Re-enable once tested:
+          # - identifier: linux
+          #   name: Linux x64
           #   runner: ubuntu-latest
-          #   export-preset: "Linux/X11"
-          # - identifier: macos
-          #   name: macOS
-          #   runner: macos-latest
-          #   export-preset: "macOS"
-
+          #   preset: Linux
+          #   suffix: ""
+          #   artifact-path: builds/linux
+          #   upload-archive: true
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           lfs: true
 
       - name: Setup .NET
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@v6
         with:
           dotnet-version: ${{ env.DOTNET_VERSION }}
 
-      - name: Cache .NET packages
-        uses: actions/cache@v4
+      - name: Cache NuGet packages
+        uses: actions/cache@v6
         with:
           path: ~/.nuget/packages
-          key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj') }}
+          key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj', '**/*.sln') }}
           restore-keys: |
             ${{ runner.os }}-nuget-
 
+      # `use-dotnet` selects the *mono* editor build of Godot (required for C#);
+      # it does not install the .NET SDK — setup-dotnet above does that.
       - name: Setup Godot
         uses: chickensoft-games/setup-godot@v2
         with:
           version: ${{ env.GODOT_VERSION }}
+          use-dotnet: true
           include-templates: true
 
       - name: Verify Godot installation
         run: godot --version
 
-      - name: Import project (generates .godot folder)
-        run: godot --headless --import
-        working-directory: ./KOKTKaraokeParty
+      - name: Import project (generate .godot metadata)
+        run: godot --headless --path KOKTKaraokeParty --import
 
+      # Fast compile-check before the slower export. Note: the export runs a
+      # fresh `dotnet publish -c ExportRelease` internally (research doc §2), so
+      # this step is a warm-up, not the source of the shippable bits.
       - name: Restore .NET dependencies
         run: dotnet restore
-        working-directory: ./KOKTKaraokeParty
+        working-directory: KOKTKaraokeParty
 
       - name: Build .NET project
-        run: dotnet build --configuration Release --no-restore
-        working-directory: ./KOKTKaraokeParty
+        run: dotnet build --no-restore --configuration Release
+        working-directory: KOKTKaraokeParty
 
-      - name: Create builds directory
-        run: mkdir -p builds
+      - name: Create export directory
+        run: mkdir -p builds/${{ matrix.identifier }}
 
+      # Known-benign on 4.4.1: Godot's _ExportEnd() can throw a
+      # DirectoryNotFoundException deleting the temp publish dir AFTER the output
+      # is complete (godotengine/godot#117746); exit code stays 0 and the output
+      # is unaffected. The Verify step is the real guard — a failed internal
+      # publish does not always change the exit code (research doc §7.2).
       - name: Export project
-        run: |
-          mkdir -p builds/${{ matrix.identifier }}
-          godot --headless --export-release "${{ matrix.export-preset }}" builds/${{ matrix.identifier }}/${{ env.EXPORT_NAME }}${{ matrix.identifier == 'windows-desktop' && '.exe' || '' }}
-        working-directory: ./KOKTKaraokeParty
+        run: godot --headless --path KOKTKaraokeParty --export-release "${{ matrix.preset }}" "builds/${{ matrix.identifier }}/${{ env.EXPORT_NAME }}${{ matrix.suffix }}"
 
+      - name: Verify export output
+        run: |
+          out="builds/${{ matrix.identifier }}/${{ env.EXPORT_NAME }}${{ matrix.suffix }}"
+          if [ ! -s "$out" ]; then
+            echo "::error::Export did not produce a non-empty $out"
+            echo "builds/ contains:"
+            find builds -maxdepth 3 -print | head -n 60
+            exit 1
+          fi
+          ls -lh builds/${{ matrix.identifier }}/
+          case "$out" in
+            *.zip) unzip -l "$out" | tail -n 3 ;;
+          esac
+
+      # Build artifacts are ~500 MB each; only keep them where someone will
+      # actually download them (artifact storage quota hygiene). To get a build
+      # from a feature branch, run the workflow manually on that branch.
       - name: Upload build artifact
-        uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop'
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.identifier }}-build
-          path: builds/${{ matrix.identifier }}
-          retention-days: 7
+          path: ${{ matrix.artifact-path }}
+          archive: ${{ matrix.upload-archive }}
+          retention-days: 3
+          if-no-files-found: error
