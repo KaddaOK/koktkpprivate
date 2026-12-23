@@ -241,3 +241,27 @@ godot --headless --path KOKTKaraokeParty \
 5. **Windows export_path ends in `.exe`** → `--export-release` CLI override must also
    target a `.exe` path (presets bake that in); Windows output is a *directory*, so the
    workflow zips the whole directory for upload.
+
+### 7.3 Post-mortem: first real CI run failed (2026-12-23, push of `mac_os` @ 3272939)
+
+Both `Build and Test` and `Release` runs appeared and failed instantly with **zero
+jobs**. The run pages showed `Invalid workflow file: ... (Line: N): Required property
+is missing: runs-on`.
+
+- **Root cause:** the matrix jobs (`export` in build.yml, `build` in release.yml)
+  carried `runner: windows-latest|macos-latest` inside their `matrix.include` entries
+  but were missing the job-level `runs-on: ${{ matrix.runner }}`. Fixed in both files;
+  both now pass `actionlint` (v1.7.12) cleanly — actionlint flags exactly this error
+  (`"runs-on" section is missing in job "export"`), so it should be part of the local
+  workflow before every push.
+- **Why "Release" ran without any tag being pushed:** it wasn't a trigger match. When a
+  push modifies `.github/workflows/*`, GitHub validates the files and records failed
+  zero-job runs for invalid ones regardless of their trigger filters (the run entry's
+  `event: push` / `head_branch: mac_os` and its display of the commit title gave this
+  away). Once the files are valid, `release.yml` only runs on `v*.*.*` tag pushes.
+- **Release-safety design check (concern: "release ran even though build failed"):**
+  `release.yml` is self-contained — its `create-release` job has `needs: build`, and
+  `build` has `needs: test`. It re-runs the unit tests and both exports from the tagged
+  commit, so a bad tag can never produce a published release. There is (and natively
+  can be) no cross-workflow dependency on `build.yml` runs; the tag-triggered pipeline
+  re-verifies everything itself.

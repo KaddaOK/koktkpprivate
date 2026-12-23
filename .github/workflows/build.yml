@@ -73,6 +73,7 @@ jobs:
   export:
     name: Export ${{ matrix.name }}
     needs: test
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
