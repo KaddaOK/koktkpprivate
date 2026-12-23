@@ -53,8 +53,28 @@ jobs:
       - name: Build
         run: dotnet build --no-restore --configuration Release
 
-      - name: Test
+      - name: Test (xUnit)
         run: dotnet test --no-build --configuration Release --verbosity normal
+
+      # ---- GoDotTest suite (same wiring as build.yml — the release path
+      # re-verifies everything from the tagged commit, tests included) ----
+      - name: Setup Godot
+        uses: chickensoft-games/setup-godot@v2
+        with:
+          version: ${{ env.GODOT_VERSION }}
+          use-dotnet: true
+
+      - name: Build Godot test project
+        run: godot --headless --build-solutions --quit || exit 0
+        working-directory: KOKTKaraokeParty.Tests
+
+      - name: Build GoDotTest assemblies
+        run: dotnet build KOKTKaraokeParty.Tests.csproj
+        working-directory: KOKTKaraokeParty.Tests
+
+      - name: Run GoDotTest suite
+        run: godot --headless --run-tests --quit-on-finish
+        working-directory: KOKTKaraokeParty.Tests
 
   build:
     name: Build ${{ matrix.name }}
@@ -120,24 +140,26 @@ jobs:
         working-directory: KOKTKaraokeParty
 
       - name: Create export directory
-        run: mkdir -p builds/${{ matrix.identifier }}
+        # Absolute path on purpose: Godot resolves relative --export-release
+        # paths against the --path project dir, not the CWD (research doc §8).
+        run: mkdir -p "$GITHUB_WORKSPACE/builds/${{ matrix.identifier }}"
 
       # Known-benign on 4.4.1: _ExportEnd() may throw DirectoryNotFoundException
       # AFTER a successful export (godotengine/godot#117746); exit code stays 0.
       # The Verify step is the real guard — see docs/ci-cd-research.md §7.2.
       - name: Export project
-        run: godot --headless --path KOKTKaraokeParty --export-release "${{ matrix.preset }}" "builds/${{ matrix.identifier }}/${{ env.EXPORT_NAME }}${{ matrix.suffix }}"
+        run: godot --headless --path KOKTKaraokeParty --export-release "${{ matrix.preset }}" "$GITHUB_WORKSPACE/builds/${{ matrix.identifier }}/${{ env.EXPORT_NAME }}${{ matrix.suffix }}"
 
       - name: Verify export output
         run: |
-          out="builds/${{ matrix.identifier }}/${{ env.EXPORT_NAME }}${{ matrix.suffix }}"
+          out="$GITHUB_WORKSPACE/builds/${{ matrix.identifier }}/${{ env.EXPORT_NAME }}${{ matrix.suffix }}"
           if [ ! -s "$out" ]; then
             echo "::error::Export did not produce a non-empty $out"
             echo "builds/ contains:"
             find builds -maxdepth 3 -print | head -n 60
             exit 1
           fi
-          ls -lh builds/${{ matrix.identifier }}/
+          ls -lh "$GITHUB_WORKSPACE/builds/${{ matrix.identifier }}/"
 
       # Windows: ZIP the whole export dir — the .exe needs the .pck and the
       # data_KOKTKaraokeParty_windows_x86_64 folder next to it (embed_pck=false).

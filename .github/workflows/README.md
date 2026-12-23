@@ -18,7 +18,9 @@ Automated build/test/release workflows for the KOKT Karaoke Party Godot C# proje
 **Jobs**
 
 1. **Unit tests** (`ubuntu-latest`): `dotnet restore` / `build` / `test` (xUnit +
-   coverlet). Test results are uploaded as the `test-results` artifact.
+   coverlet), **plus** the GoDotTest suite run headlessly in Godot
+   (`KOKTKaraokeParty.Tests` is a hybrid project — `dotnet test` only runs the xUnit
+   half). Test results are uploaded as the `test-results` artifact.
 2. **Export** (runs only if tests pass), matrix:
    - **Windows x64** (`windows-latest`) — headless Godot 4.4.1 export, preset
      `Windows Desktop` → `.exe` + `.pck` + assemblies folder.
@@ -45,7 +47,8 @@ git push origin v1.2.3
 
 **What it does**
 
-1. Runs the same unit tests (so a tagged build is always tested).
+1. Runs the same unit tests — xUnit **and** GoDotTest (so a tagged build is always
+   fully tested).
 2. Builds both platforms (same export matrix as `build.yml`).
 3. Packages:
    - **Windows**: ZIP of the whole export directory — the `.exe` needs the `.pck` and
@@ -77,6 +80,9 @@ git push origin v1.2.3
 
 ## Maintenance notes
 
+- Export output paths must be **absolute** (`$GITHUB_WORKSPACE/builds/...`): Godot
+  resolves relative `--export-release` paths against the `--path` project dir, not the
+  CWD (research doc §8.1).
 - Bumping the engine means changing `GODOT_VERSION` **and** the `Godot.NET.Sdk` version
   in `KOKTKaraokeParty/KOKTKaraokeParty.csproj` together (they must match).
 - The macOS export uses built-in ad-hoc signing (`codesign/codesign=1` in

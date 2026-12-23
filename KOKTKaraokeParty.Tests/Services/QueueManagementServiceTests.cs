@@ -1,6 +1,7 @@
 using Chickensoft.GoDotTest;
 using Chickensoft.GodotTestDriver;
 using Godot;
+using KOKTKaraokeParty.Controls.SessionPrepWizard;
 using KOKTKaraokeParty.Services;
 using Moq;
 using Newtonsoft.Json;
@@ -60,20 +61,25 @@ public class QueueManagementServiceTests(Node testScene) : TestClass(testScene)
         _service.NowPlaying.ShouldBeNull();
     }
 
-    [Test]
-    public void Initialize_LoadsQueueFromDisk_AndFiresQueueLoadedEvent()
+    private void ArrangeSavedQueueWithThreeItems()
     {
-        // Arrange
         var testItems = new[]
         {
             CreateTestItem("http://test1.com", "Singer 1"),
             CreateTestItem("http://test2.com", "Singer 2"),
             CreateTestItem("http://test3.com", "Singer 3")
         };
-        var queueJson = JsonConvert.SerializeObject(testItems);
-        
+
         _mockFileWrapper.Setup(f => f.Exists(It.IsAny<string>())).Returns(true);
-        _mockFileWrapper.Setup(f => f.ReadAllText(It.IsAny<string>())).Returns(queueJson);
+        _mockFileWrapper.Setup(f => f.ReadAllText(It.IsAny<string>()))
+            .Returns(JsonConvert.SerializeObject(testItems));
+    }
+
+    [Test]
+    public void Initialize_LoadsSavedQueueIntoPreview_QueueStaysEmptyUntilRestoreOption()
+    {
+        // Arrange
+        ArrangeSavedQueueWithThreeItems();
 
         bool queueLoadedFired = false;
         _service.QueueLoaded += () => queueLoadedFired = true;
@@ -82,15 +88,80 @@ public class QueueManagementServiceTests(Node testScene) : TestClass(testScene)
         _service.Initialize(_mockFileWrapper.Object, _mockYtDlpProvider.Object);
 
         // Assert
+        // The saved queue is loaded as a *preview* only (it feeds the session
+        // prep wizard's restore prompt); the live queue stays empty and no
+        // QueueLoaded event fires until a restore option is applied via
+        // ApplySavedQueueRestoreOption.
+        _service.QueueCount.ShouldBe(0);
+        _service.NowPlaying.ShouldBeNull();
+        queueLoadedFired.ShouldBeFalse();
+
+        var preview = _service.GetSavedQueuePreviewItems();
+        preview.Count.ShouldBe(3);
+        preview[0].SingerName.ShouldBe("Singer 1");
+        preview[1].SingerName.ShouldBe("Singer 2");
+        preview[2].SingerName.ShouldBe("Singer 3");
+    }
+
+    [Test]
+    public void ApplySavedQueueRestoreOption_YesAll_RestoresAllItems_AndFiresQueueLoaded()
+    {
+        // Arrange
+        ArrangeSavedQueueWithThreeItems();
+        _service.Initialize(_mockFileWrapper.Object, _mockYtDlpProvider.Object);
+
+        bool queueLoadedFired = false;
+        _service.QueueLoaded += () => queueLoadedFired = true;
+
+        // Act
+        _service.ApplySavedQueueRestoreOption(QueueRestoreOption.YesAll);
+
+        // Assert
         _service.QueueCount.ShouldBe(3);
         queueLoadedFired.ShouldBeTrue();
-        
-        // Verify all items are accessible
+
+        // Verify all items are accessible, in saved order
         var loadedItems = _service.GetQueueItems().ToList();
         loadedItems.Count.ShouldBe(3);
         loadedItems[0].SingerName.ShouldBe("Singer 1");
         loadedItems[1].SingerName.ShouldBe("Singer 2");
         loadedItems[2].SingerName.ShouldBe("Singer 3");
+    }
+
+    [Test]
+    public void ApplySavedQueueRestoreOption_YesExceptFirst_SkipsFirstItem()
+    {
+        // Arrange
+        ArrangeSavedQueueWithThreeItems();
+        _service.Initialize(_mockFileWrapper.Object, _mockYtDlpProvider.Object);
+
+        // Act
+        _service.ApplySavedQueueRestoreOption(QueueRestoreOption.YesExceptFirst);
+
+        // Assert
+        _service.QueueCount.ShouldBe(2);
+        var loadedItems = _service.GetQueueItems().ToList();
+        loadedItems[0].SingerName.ShouldBe("Singer 2");
+        loadedItems[1].SingerName.ShouldBe("Singer 3");
+    }
+
+    [Test]
+    public void ApplySavedQueueRestoreOption_StartFresh_StartsEmpty_AndFiresQueueLoaded()
+    {
+        // Arrange
+        ArrangeSavedQueueWithThreeItems();
+        _service.Initialize(_mockFileWrapper.Object, _mockYtDlpProvider.Object);
+
+        bool queueLoadedFired = false;
+        _service.QueueLoaded += () => queueLoadedFired = true;
+
+        // Act
+        _service.ApplySavedQueueRestoreOption(QueueRestoreOption.StartFresh);
+
+        // Assert
+        _service.QueueCount.ShouldBe(0);
+        _service.NowPlaying.ShouldBeNull();
+        queueLoadedFired.ShouldBeTrue();
     }
 
     [Test]

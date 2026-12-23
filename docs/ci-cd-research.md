@@ -265,3 +265,77 @@ is missing: runs-on`.
   commit, so a bad tag can never produce a published release. There is (and natively
   can be) no cross-workflow dependency on `build.yml` runs; the tag-triggered pipeline
   re-verifies everything itself.
+
+---
+
+## 8. Second-run post-mortem (2026-12-23, run of `mac_os` @ `217f97b`)
+
+The run after the `runs-on` fix: **Unit tests job PASSED**; both export jobs failed at
+the export step with:
+
+```
+ERROR: Export: Target folder does not exist or is inaccessible: "builds/macos"
+```
+
+### 8.1 Root cause: relative `--export-release` paths resolve against the project dir
+
+- Godot resolves **relative** `--export-release` output paths against the project dir
+  given via `--path` (`KOKTKaraokeParty/`), **not** the process CWD. So
+  `--path KOKTKaraokeParty --export-release "macOS" "builds/macos/KOKTKaraokeParty.zip"`
+  targeted `KOKTKaraokeParty/builds/macos/` — which does not exist. The
+  `mkdir -p builds/...` step had created the dir at the repo root (wrong location
+  relative to Godot's resolution rule).
+- **Reproduced locally:** relative path → the same error; absolute path
+  (`$PWD/builds/macos/KOKTKaraokeParty.zip`) → exit 0, **479 MB** zip at the repo root.
+- **Fix (build.yml + release.yml):** absolute paths everywhere —
+  `mkdir -p "$GITHUB_WORKSPACE/builds/<id>"`, the same absolute path passed to
+  `--export-release`, and the Verify step checks that same path.
+
+### 8.2 GoDotTest wiring (the Unit tests job was only half-testing)
+
+- `KOKTKaraokeParty.Tests` is a **hybrid** project: 81 xUnit tests (discovered by
+  `dotnet test`/vstest) + 63 GoDotTest tests (need the Godot runtime). CI's
+  `dotnet test` only ran the former.
+- Verified CI invocation — matches chickensoft-games/GoDotTest's own `tests.yaml`,
+  all with `working-directory: KOKTKaraokeParty.Tests`:
+  1. `godot --headless --build-solutions --quit || exit 0` — generates `.godot`
+     metadata from a fresh checkout; `|| exit 0` mirrors upstream (the real compile
+     gate is the next step).
+  2. `dotnet build KOKTKaraokeParty.Tests.csproj` — Debug build →
+     `.godot/mono/temp/bin/Debug/KOKTKaraokeParty.Tests.dll` (where Godot loads test
+     assemblies from).
+  3. `godot --headless --run-tests --quit-on-finish` — runs the suite.
+     `--quit-on-finish` is required both to terminate and to propagate failures as a
+     non-zero exit code (GoDotTest exits `reporter.HadError ? 1 : 0` via
+     `SceneTree.Quit`).
+- Verified locally with a fresh-checkout simulation (`.godot` moved aside): all three
+  steps behaved as expected, including **exit 1 on an injected failure**. The RID-leak
+  warnings at exit are benign.
+- Added to the Unit tests job in `build.yml` **and** the test job in `release.yml`
+  (the release path re-verifies everything from the tagged commit, tests included).
+
+### 8.3 Stale GoDotTest failure surfaced by the wiring (fixed)
+
+Once the suite actually ran, `QueueManagementServiceTests.Initialize_LoadsQueueFromDisk_AndFiresQueueLoadedEvent`
+failed (62 passed / 1 failed): expected `QueueCount == 3` right after `Initialize`,
+got 0.
+
+- Root cause: the test asserted **pre-refactor** behavior. `QueueManagementService`
+  now uses a preview → wizard → apply flow:
+  - `Initialize` → `LoadQueueFromDiskIfExists()` deserializes the saved queue into
+    `_savedQueuePreview` only (feeds the session-prep wizard's restore prompt,
+    `RootController.cs:186`), leaves `_queue` empty and fires no `QueueLoaded`.
+  - `ApplySavedQueueRestoreOption(QueueRestoreOption)` populates the live queue and
+    fires `QueueLoaded` (`RootController.cs:226`).
+- Fix: replaced the stale test with four tests asserting the current intended flow:
+  preview-only `Initialize`; `YesAll` restores all + fires the event;
+  `YesExceptFirst` skips the first item; `StartFresh` starts empty + fires the event.
+- Local re-run: **66 passed / 0 failed, exit 0**.
+
+### 8.4 State after these fixes (all verified locally)
+
+- xUnit: 81/81 (`dotnet test --no-build`, Release).
+- GoDotTest: 66/66 (`godot --headless --run-tests --quit-on-finish` from
+  `KOKTKaraokeParty.Tests`).
+- macOS export with absolute output path: exit 0, 479 MB zip.
+- Both workflows pass `actionlint` v1.7.12.
