@@ -2,6 +2,11 @@ name: Build and Test
 
 # CI for every branch (so feature branches like `mac_os` can be validated without
 # touching main/develop), plus PRs into main/develop and manual runs.
+# Purpose: prove the code compiles and both test suites pass. The export jobs run
+# as a build check only — their output is deliberately NOT uploaded: a full build's
+# assets (~670 MB) exceed the account-wide artifact storage quota (500 MB on the
+# Free plan), so any upload would fail mid-run (research doc §9). Shippable builds
+# come from release.yml, which uploads assets straight onto a draft GitHub Release.
 # Full research/design rationale: docs/ci-cd-research.md
 on:
   push:
@@ -115,8 +120,6 @@ jobs:
             # Windows export output is an .exe path; the .pck and the assemblies
             # folder land next to it (embed_pck=false) — all three ship together.
             suffix: .exe
-            artifact-path: builds/windows
-            upload-archive: true
           - identifier: macos
             name: macOS (universal)
             runner: macos-latest
@@ -124,8 +127,6 @@ jobs:
             # A .zip output path makes Godot emit a zipped .app (universal binary,
             # ad-hoc signed — no certificate needed).
             suffix: .zip
-            artifact-path: builds/macos/KOKTKaraokeParty.zip
-            upload-archive: false
           # The Linux preset is named "Linux" (not "Linux/X11") and uses
           # embed_pck=true (single binary, no suffix). Re-enable once tested:
           # - identifier: linux
@@ -133,8 +134,6 @@ jobs:
           #   runner: ubuntu-latest
           #   preset: Linux
           #   suffix: ""
-          #   artifact-path: builds/linux
-          #   upload-archive: true
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -208,15 +207,8 @@ jobs:
             *.zip) unzip -l "$out" | tail -n 3 ;;
           esac
 
-      # Build artifacts are ~500 MB each; only keep them where someone will
-      # actually download them (artifact storage quota hygiene). To get a build
-      # from a feature branch, run the workflow manually on that branch.
-      - name: Upload build artifact
-        if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop'
-        uses: actions/upload-artifact@v7
-        with:
-          name: ${{ matrix.identifier }}-build
-          path: ${{ matrix.artifact-path }}
-          archive: ${{ matrix.upload-archive }}
-          retention-days: 3
-          if-no-files-found: error
+      # No upload step on purpose (research doc §9): a full build's assets
+      # (~670 MB for windows+macos) exceed the account-wide artifact storage
+      # quota (500 MB on the Free plan), so uploading would fail mid-run and
+      # turn CI red. The export output dies with the runner — its job is to
+      # prove the export pipeline works. Shippable builds come from release.yml.

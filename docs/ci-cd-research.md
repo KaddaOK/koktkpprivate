@@ -339,3 +339,70 @@ got 0.
   `KOKTKaraokeParty.Tests`).
 - macOS export with absolute output path: exit 0, 479 MB zip.
 - Both workflows pass `actionlint` v1.7.12.
+
+---
+
+## 9. Artifact storage quota — CI no longer uploads builds (2026-12-23)
+
+User challenge while CI was running: *"the purpose of build.yml is to confirm the
+code compiles and the unit tests run and pass… I'm under the impression that the
+artifact storage limit is 500 MB total… our macOS artifact is ~430 MB and the
+Windows one ~189 MB — doesn't that cause us a problem?"* Both points confirmed.
+
+### 9.1 The quota facts
+
+- Artifact storage is **account-wide** — shared across every repository and GitHub
+  Packages: **500 MB on the Free plan** (1 GB on Pro). Not per-repo, not per-run.
+- When full, every upload fails with `Failed to CreateArtifact: Artifact storage
+  quota has been hit. Unable to upload any new artifacts.` — failing the job (red
+  CI). After cleanup, GitHub only recounts the quota every **6–12 hours**, so even
+  small uploads (`test-results`) stay blocked for half a day.
+- `retention-days` does **not** mitigate this: the quota is enforced at upload
+  time, and a single run's assets already exceed it.
+
+### 9.2 The math
+
+- Measured/known sizes: macOS zip **479 MB** (local export), Windows **~189 MB**
+  → **~668 MB per full build**, before Linux (~+180 MB when re-enabled).
+- `build.yml`'s old conditional upload (main/develop/dispatch only) reduced
+  frequency but not the per-run overflow: one run on `main` = 668 MB > 500 MB →
+  the second upload fails → red CI. Unviable on Free. (Runs on feature branches
+  were safe only because they didn't upload.)
+- `release.yml` had the **same bug**: `asset-windows` + `asset-macos` artifacts
+  (~668 MB, retention 7 days) downloaded by `create-release` would blow the quota
+  mid-release — the first tag pushed would have failed the release.
+
+### 9.3 Decisions (user-approved)
+
+- **build.yml** — keep the export jobs as a per-push **build check** (they catch
+  export_presets/template regressions early), but **never upload**: output dies
+  with the runner. Removed the `Upload build artifact` step and the now-unused
+  `artifact-path`/`upload-archive` matrix fields. The small `test-results`
+  artifact stays.
+  - Compile-check parity: the root `KOKTKaraokeParty.sln` contains both projects,
+    so the test job's `dotnet build` already compiles the whole game — the export
+    jobs' `dotnet build` steps are warm-ups, not the only compile gate.
+- **release.yml** — restructured to **zero artifact storage**:
+  1. `create-draft` (after tests): `gh release create --draft` (prerelease flag
+     for `-` tags; if a release already exists for the tag — workflow re-run after
+     a failure — it resets the existing one to draft instead of failing).
+  2. Platform jobs: export + package as before, then `gh release upload <tag>
+     <zip> --clobber` straight onto the draft.
+  3. `publish`: verifies exactly 2 assets, writes the release notes to a file,
+     and `gh release edit <tag> --draft=false --notes-file …`.
+  - `gh` is preinstalled on GitHub-hosted runners; auth via
+    `GH_TOKEN: ${{ github.token }}` with job-level `permissions: contents: write`
+    (the test job stays read-only).
+  - Drops `softprops/action-gh-release` and `actions/download-artifact` from the
+    release path entirely; the release body (download table, Windows/macOS install
+    instructions, Gatekeeper caveat) is unchanged.
+
+### 9.4 Verification
+
+- `actionlint` clean on both workflows.
+- The gh flow could not be exercised locally (`gh` not installed; a real test needs
+  a tag push). The commands used are the documented `gh release` CRUD set
+  (create/edit/view/upload); first real exercise will be the next tag push. If
+  anything misbehaves, the failure mode is visible in the `create-draft` /
+  `Upload asset` / `publish` step logs — and a stray draft can simply be deleted
+  on the Releases page (it costs no quota).

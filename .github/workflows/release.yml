@@ -2,6 +2,11 @@ name: Release
 
 # Cut a release with:  git tag v1.2.3 && git push origin v1.2.3
 # Tags containing "-" (e.g. v1.2.3-beta1) are published as prereleases.
+#
+# Flow: test -> create a DRAFT release -> platform jobs upload their asset
+# straight onto the draft via gh (no artifact storage: a full asset set,
+# ~670 MB, exceeds the account-wide 500 MB Free-plan quota — research doc §9)
+# -> publish verifies the assets and flips the draft to a real release.
 on:
   push:
     tags:
@@ -76,10 +81,43 @@ jobs:
         run: godot --headless --run-tests --quit-on-finish
         working-directory: KOKTKaraokeParty.Tests
 
+  # Creates the (draft) GitHub Release up front so the platform build jobs can
+  # upload their assets directly onto it — no artifact storage involved (a full
+  # set of assets, ~670 MB, exceeds the account-wide 500 MB Free-plan quota;
+  # research doc §9). Drafts are invisible to users until `publish` flips them.
+  create-draft:
+    name: Create draft release
+    runs-on: ubuntu-latest
+    needs: test
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Create draft release (or reset an existing one)
+        run: |
+          tag="${{ github.ref_name }}"
+          title="KOKT Karaoke Party $tag"
+          notes="Building release assets — they appear here as each platform's build finishes."
+
+          # Tags containing "-" (e.g. v1.2.3-beta1) are prereleases.
+          pre_flag=()
+          [[ "$tag" == *-* ]] && pre_flag=(--prerelease)
+
+          if gh release view "$tag" >/dev/null 2>&1; then
+            # Workflow re-run after a failed attempt: reset to draft, keep the tag.
+            gh release edit "$tag" --draft "${pre_flag[@]}" --title "$title" --notes "$notes"
+          else
+            gh release create "$tag" --draft "${pre_flag[@]}" \
+              --title "$title" --notes "$notes"
+          fi
+
   build:
     name: Build ${{ matrix.name }}
-    needs: test
+    needs: create-draft
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -173,66 +211,63 @@ jobs:
         if: matrix.identifier == 'macos'
         run: cp builds/macos/${{ env.EXPORT_NAME }}.zip builds/${{ env.EXPORT_NAME }}-${{ github.ref_name }}-macos-universal.zip
 
-      - name: Upload release asset
-        uses: actions/upload-artifact@v7
-        with:
-          name: asset-${{ matrix.identifier }}
-          path: builds/${{ env.EXPORT_NAME }}-${{ github.ref_name }}-${{ matrix.asset-suffix }}.zip
-          archive: false
-          retention-days: 7
-          if-no-files-found: error
+      # Upload straight onto the draft release (created by `create-draft`) —
+      # bypasses artifact storage entirely, so the ~470 MB macOS zip costs us
+      # zero quota (research doc §9). --clobber makes workflow re-runs safe.
+      - name: Upload asset to draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${{ github.ref_name }}" \
+            "builds/${{ env.EXPORT_NAME }}-${{ github.ref_name }}-${{ matrix.asset-suffix }}.zip" \
+            --clobber
 
-  create-release:
-    name: Create GitHub Release
+  publish:
+    name: Publish release
     runs-on: ubuntu-latest
     needs: build
     permissions:
       contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
-      - name: Download all artifacts
-        uses: actions/download-artifact@v8
-        with:
-          path: release-assets
-          merge-multiple: true
-
-      - name: Verify assets
+      - name: Verify assets and publish
         run: |
-          ls -lh release-assets/
-          count=$(find release-assets -maxdepth 1 -name '*.zip' | wc -l)
+          tag="${{ github.ref_name }}"
+
+          # One asset per platform in the build matrix — update this count if
+          # Linux is ever re-enabled (research doc §9).
+          gh release view "$tag"
+          count=$(gh release view "$tag" --json assets --jq '.assets | length')
           if [ "$count" -ne 2 ]; then
-            echo "::error::Expected 2 release assets, found $count"
+            echo "::error::Expected 2 release assets on $tag, found $count"
             exit 1
           fi
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: ${{ github.ref_name }}
-          name: KOKT Karaoke Party ${{ github.ref_name }}
-          prerelease: ${{ contains(github.ref_name, '-') }}
-          fail_on_unmatched_files: true
-          files: |
-            release-assets/${{ env.EXPORT_NAME }}-${{ github.ref_name }}-windows-x64.zip
-            release-assets/${{ env.EXPORT_NAME }}-${{ github.ref_name }}-macos-universal.zip
-          body: |
-            ## KOKT Karaoke Party ${{ github.ref_name }}
+          cat > release-notes.md <<'NOTES'
+          ## KOKT Karaoke Party ${{ github.ref_name }}
 
-            ### Downloads
+          ### Downloads
 
-            | Platform | File |
-            |---|---|
-            | Windows 10/11 (x64) | `${{ env.EXPORT_NAME }}-${{ github.ref_name }}-windows-x64.zip` |
-            | macOS — Intel & Apple Silicon | `${{ env.EXPORT_NAME }}-${{ github.ref_name }}-macos-universal.zip` |
+          | Platform | File |
+          |---|---|
+          | Windows 10/11 (x64) | `${{ env.EXPORT_NAME }}-${{ github.ref_name }}-windows-x64.zip` |
+          | macOS — Intel & Apple Silicon | `${{ env.EXPORT_NAME }}-${{ github.ref_name }}-macos-universal.zip` |
 
-            **No .NET installation required** — the builds are self-contained; the .NET runtime is bundled.
+          **No .NET installation required** — the builds are self-contained; the .NET runtime is bundled.
 
-            ### Windows
-            1. Extract the ZIP **completely** — the `.exe` needs the `.pck` file and the
-               `data_KOKTKaraokeParty_windows_x86_64` folder next to it.
-            2. Run `KOKTKaraokeParty.exe`.
+          ### Windows
+          1. Extract the ZIP **completely** — the `.exe` needs the `.pck` file and the
+             `data_KOKTKaraokeParty_windows_x86_64` folder next to it.
+          2. Run `KOKTKaraokeParty.exe`.
 
-            ### macOS — first launch (Gatekeeper)
-            The app is **ad-hoc signed but not notarized**, so Gatekeeper blocks the
-            first launch. Either:
-            - right-click (or Control-click) `KOKT Karaoke Party.app` → **Open** → **Open** again, or
-            - run: `xattr -dr com.apple.quarantine "KOKT Karaoke Party.app"`
+          ### macOS — first launch (Gatekeeper)
+          The app is **ad-hoc signed but not notarized**, so Gatekeeper blocks the
+          first launch. Either:
+          - right-click (or Control-click) `KOKT Karaoke Party.app` → **Open** → **Open** again, or
+          - run: `xattr -dr com.apple.quarantine "KOKT Karaoke Party.app"`
+          NOTES
+
+          # Clear --draft: the release becomes visible and downloadable. Title,
+          # prerelease flag and assets were set by create-draft / the build jobs.
+          gh release edit "$tag" --draft=false --notes-file release-notes.md

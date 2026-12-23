@@ -21,7 +21,9 @@ Automated build/test/release workflows for the KOKT Karaoke Party Godot C# proje
    coverlet), **plus** the GoDotTest suite run headlessly in Godot
    (`KOKTKaraokeParty.Tests` is a hybrid project — `dotnet test` only runs the xUnit
    half). Test results are uploaded as the `test-results` artifact.
-2. **Export** (runs only if tests pass), matrix:
+2. **Export** (runs only if tests pass) — a **build check only**: the output proves
+   the export pipeline works and is deliberately never uploaded (see Artifacts).
+   Matrix:
    - **Windows x64** (`windows-latest`) — headless Godot 4.4.1 export, preset
      `Windows Desktop` → `.exe` + `.pck` + assemblies folder.
    - **macOS universal** (`macos-latest`) — preset `macOS` → zipped `.app` with a
@@ -31,10 +33,11 @@ Automated build/test/release workflows for the KOKT Karaoke Party Godot C# proje
 
 **Artifacts**
 
-- `test-results` — every run.
-- `windows-build` / `macos-build` — **only** for pushes to `main`/`develop` and manual
-  runs, because each is ~500 MB (retention: 3 days). To download a build from a feature
-  branch, run the workflow manually on that branch.
+- `test-results` — every run (a few MB: coverage + test output).
+- **Nothing else.** Export output is never uploaded: a full build's assets
+  (~670 MB for Windows + macOS) exceed the account-wide artifact storage quota
+  (500 MB on the Free plan), so any upload would fail mid-run and turn CI red
+  (research doc §9). Shippable builds come from the Release workflow.
 
 ### 2. Release (`release.yml`)
 
@@ -54,10 +57,14 @@ git push origin v1.2.3
    - **Windows**: ZIP of the whole export directory — the `.exe` needs the `.pck` and
      the `data_KOKTKaraokeParty_windows_x86_64` folder next to it (`embed_pck=false`).
    - **macOS**: the ZIP of the `.app` that Godot produces directly.
-4. Creates a GitHub Release with both ZIPs attached via
-   `softprops/action-gh-release@v3`. Tags containing `-` (e.g. `v1.2.3-beta1`) are
-   marked as prereleases. The release body includes install instructions and the
-   macOS Gatekeeper caveat.
+4. Publishes a GitHub Release **without using artifact storage** (the asset set
+   exceeds the Free-plan quota — research doc §9):
+   - a small job creates a **draft** release once tests pass,
+   - each platform job uploads its ZIP straight onto the draft
+     (`gh release upload --clobber`),
+   - a final job verifies the asset count and flips the draft to a published
+     release. Tags containing `-` (e.g. `v1.2.3-beta1`) are prereleases. The
+     release body includes install instructions and the macOS Gatekeeper caveat.
 
 ## Installing a build
 
@@ -80,6 +87,10 @@ git push origin v1.2.3
 
 ## Maintenance notes
 
+- Artifact storage is **account-wide** (500 MB on the Free plan, 1 GB on Pro) and
+  shared with GitHub Packages; when it's full, *every* upload fails (including
+  `test-results`) until GitHub recounts (6–12 h after cleanup). Keep CI artifacts
+  small and never upload export output (research doc §9).
 - Export output paths must be **absolute** (`$GITHUB_WORKSPACE/builds/...`): Godot
   resolves relative `--export-release` paths against the `--path` project dir, not the
   CWD (research doc §8.1).
